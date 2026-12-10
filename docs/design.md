@@ -17,7 +17,7 @@ user's explicit yes.
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, later `/respond-to-review`, `/learn-rules` | `/review-pr` done |
-| `harkness` | One Rust binary: TUI, background watcher, CLI | planned (M2) |
+| `harkness/` | One Rust binary: TUI, background watcher, CLI | read-only TUI done (M2) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
@@ -37,21 +37,38 @@ sending to GitHub, merging rules.
 
 ## TUI
 
-Tabs: **Needs you**, **Waiting on others**, **FYI**, **Done today**. Columns: #, Type, PR,
-Title, From, Waiting, Status. A header shows the watcher, `gh` login, today's spend and the last
-sync.
+**One task per PR** (host + repo + number). Syncing again never duplicates it; everything that
+happens on the PR (review requests, reviews, comments, replies, commits) becomes an item on that
+task.
+
+Tabs: **Needs you**, **Waiting on others**, **FYI**, **Done**. Columns: #, Type, PR, Title, From,
+Waiting, Status. Titles are cut at `title_max` (48) characters; expand the row or press `w` to see
+them whole. A header shows the account, the last sync and any sync error.
+
+- `space` expands a task in place: the whole title, why it has its status, and its latest items,
+  with ● on anything new since you last looked.
+- `Enter` opens it full screen, k9s style: **overview**, **activity** (every comment in full),
+  **history** (requests, reviews, commits; later drafts and sends). Leaving marks it all seen.
+
+For a PR you review, a review request opens a cycle and your submitted review closes it. After
+that, only comments and replies from others count as new; new commits alone change nothing, and
+only a new review request reopens the cycle (`re-review`). Bots never count.
 
 | Status | Color | Meaning |
 |---|---|---|
-| `new` | blue | Just arrived |
-| `queued` | gray | Waiting for quiet, or for a free job slot |
-| `drafting` | yellow | Agent running |
-| `draft ready` | green | Ready for you |
-| `stale` | orange | New activity since the draft; re-drafting |
-| `skipped` | dim | Filtered by your rules; `a` runs it anyway |
-| `failed` | red | `l` shows the log |
-| `pending on GitHub` | cyan | Sent; you still need to Submit |
-| `waiting on author` | dim | Submitted; their turn |
+| `new` | blue | Review requested; you haven't reviewed it |
+| `re-review` | light blue | You reviewed; your review was requested again |
+| `queued`, `drafting` | gray, yellow | Agent waiting or running (M3) |
+| `draft ready` | green | The agent's review is ready for you (M3) |
+| `stale` | orange | New commits since the draft (M3) |
+| `failed` | red | The agent run failed; the log says why (M3) |
+| `sent` | cyan | Your pending review is on GitHub; submit it there |
+| `reviewed` | dim | You reviewed; nothing new from others since |
+| `new replies (n)` | magenta | You reviewed or commented; n comments or replies from others since |
+| `new comments (n)` | magenta | Your PR: n comments you haven't answered or seen |
+| `ci failed`, `changes requested`, `approved`, `waiting` | red, red, green, dim | Your PR's state |
+| `skipped` | dim | Filtered by your auto-run rules; `a` runs it anyway (M4) |
+| `fyi`, `snoozed`, `done`, `merged`, `closed` | dim | Nothing needs you; `done` comes back when something new arrives |
 
 | Key | Action |
 |---|---|
@@ -60,14 +77,16 @@ sync.
 | `dd`, then `p`/`P` | Cut a task, paste below or above |
 | `gg`/`G`, `u` | Top or bottom, undo |
 | `Tab`, `Shift-Tab` | Switch tabs |
-| `Enter`, `space` | Open details, toggle a comment between post and skip |
-| `e` | Edit a comment in `$EDITOR` |
-| `r` | Rejection reason: **w**rong, **i**ntentional, **n**ot now, **t**aste |
-| `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt |
+| `space`, `l`/`h` | Expand or collapse a task's items |
+| `Enter` | Open details; `1`-`3` or `Tab` switch sections, `Esc` goes back |
+| `w` | Show whole titles |
 | `o`, `yy` | Open in browser, copy link |
 | `x`, `s` | Done, snooze |
-| `a`, `c` | Run the agent now, continue in Claude (`claude --resume <session>`) |
-| `/`, `?`, `q` | Filter, help, quit |
+| `R`, `/`, `?`, `q` | Sync now, filter, help, quit |
+| `:add <url>`, `:sync` | Add any PR to review, sync |
+| `space` (in a draft), `e`, `r` | Toggle a comment between post and skip, edit it in `$EDITOR`, give a rejection reason: **w**rong, **i**ntentional, **n**ot now, **t**aste (M3) |
+| `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt (M3) |
+| `a`, `c` | Run the agent now, continue in Claude (`claude --resume <session>`) (M3) |
 
 Any action that sends something off the machine asks for `y`/`n` first.
 
