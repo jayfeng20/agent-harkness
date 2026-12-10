@@ -21,11 +21,14 @@ use crate::send;
 use crate::status::{Status, Tab};
 use crate::sync;
 use crate::util::{Ts, fmt_ts, now, ts};
+use crate::watch;
 
 #[derive(Default)]
 pub struct SyncInfo {
     pub running: bool,
     pub error: Option<String>,
+    /// This window starts automatic drafts. When false, a service (or another window) does.
+    pub auto_run: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,13 +207,21 @@ fn spawn_sync(cfg: Config, info: Arc<Mutex<SyncInfo>>) -> Sender<()> {
                 return;
             }
         };
+        // Hold the watch lock for as long as the TUI runs, unless `harkness watch` already does.
+        let lock = watch::try_lock().ok().flatten();
+        info.lock().unwrap().auto_run = lock.is_some();
         loop {
             info.lock().unwrap().running = true;
-            let errors: Vec<String> = cfg
+            let mut errors: Vec<String> = cfg
                 .hosts
                 .iter()
                 .filter_map(|h| sync::sync_host(&conn, h).err().map(|e| format!("{h}: {e:#}")))
                 .collect();
+            if lock.is_some()
+                && let Err(e) = watch::tick(&conn, &cfg)
+            {
+                errors.push(format!("auto-run: {e:#}"));
+            }
             {
                 let mut i = info.lock().unwrap();
                 i.running = false;
@@ -244,19 +255,7 @@ impl App {
             .filter_map(|h| meta(format!("synced:{h}")))
             .filter_map(|s| ts(&s))
             .min();
-        let today = self.now.with_timezone(&chrono::Local).date_naive();
-        self.spent_today = self
-            .rows
-            .iter()
-            .flat_map(|r| &r.jobs)
-            .filter(|j| {
-                j.finished_at
-                    .as_deref()
-                    .and_then(ts)
-                    .is_some_and(|t| t.with_timezone(&chrono::Local).date_naive() == today)
-            })
-            .filter_map(|j| j.cost_usd)
-            .sum();
+        self.spent_today = queue::spent_today(&self.rows, self.now);
         if let Some(id) = keep
             && let Some(pos) = self.visible().iter().position(|&i| self.rows[i].task.id == id)
         {

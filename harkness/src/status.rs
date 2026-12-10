@@ -9,6 +9,7 @@
 use crate::config::Config;
 use crate::db::{Item, Job, Task};
 use crate::util::{Ts, ago_phrase, ts};
+use crate::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -60,6 +61,8 @@ pub enum Status {
     /// The draft was made for an older head; the author pushed since.
     Stale,
     Failed,
+    /// Your review is wanted, but auto-run left it to you (a skip rule, a draft PR, too big).
+    Skipped,
     Sent,
     Reviewed,
     NewReplies(usize),
@@ -85,6 +88,7 @@ impl Status {
             Status::DraftReady => "draft ready".into(),
             Status::Stale => "stale".into(),
             Status::Failed => "failed".into(),
+            Status::Skipped => "skipped".into(),
             Status::Sent => "sent".into(),
             Status::Reviewed => "reviewed".into(),
             Status::NewReplies(n) => format!("new replies ({n})"),
@@ -145,6 +149,8 @@ pub struct Facts {
     pub head_sha: String,
     /// The latest review job on this task.
     pub job: Option<JobFacts>,
+    /// Why auto-run won't draft this review request, when it would otherwise.
+    pub auto_skip: Option<String>,
     pub now: Ts,
 }
 
@@ -184,12 +190,20 @@ impl Facts {
             matches!(i.kind.as_str(), "comment" | "review_comment")
                 || (i.kind == "review" && !pending(i) && !i.body.trim().is_empty())
         };
+        let my_review_at = reviews().filter(|i| mine(i) && !pending(i)).filter_map(at).max();
+        let auto = &cfg.auto_run;
+        let triggered = match role {
+            Role::Reviewer if my_review_at.is_some() => auto.re_review_requested,
+            Role::Reviewer => auto.review_requested,
+            Role::Team => auto.team_review_requested,
+            _ => false,
+        };
         Facts {
             role,
             state: task.pr.state.clone(),
             requested: task.requested,
             request_at,
-            my_review_at: reviews().filter(|i| mine(i) && !pending(i)).filter_map(at).max(),
+            my_review_at,
             my_pending: reviews().any(|i| mine(i) && pending(i)),
             others: items
                 .iter()
@@ -214,6 +228,7 @@ impl Facts {
                 head_sha: j.head_sha.clone(),
                 created_at: ts(&j.created_at),
             }),
+            auto_skip: triggered.then(|| watch::skip_reason(&task.pr, cfg)).flatten(),
             now,
         }
     }
@@ -304,7 +319,9 @@ pub fn status(f: &Facts) -> Status {
     match f.role {
         r if r.reviews() => {
             if f.cycle_open() {
-                if f.my_review_at.is_some() {
+                if f.auto_skip.is_some() {
+                    Status::Skipped
+                } else if f.my_review_at.is_some() {
                     Status::ReReview
                 } else {
                     Status::New
@@ -366,6 +383,11 @@ pub fn reason(f: &Facts, s: Status) -> String {
         Status::DraftReady => "The agent's draft is ready: check the comments, then S sends the checked ones.".into(),
         Status::Stale => "New commits since the draft; a sends it to the agent again.".into(),
         Status::Failed => "The agent run failed; the Log view says why. a tries again.".into(),
+        Status::Skipped => format!(
+            "Review requested {}; not drafted automatically because {}. a drafts it anyway.",
+            when(f.request_at),
+            f.auto_skip.as_deref().unwrap_or("of your settings")
+        ),
         Status::Sent => "Your pending review is on GitHub; submit it there to finish.".into(),
         Status::Reviewed => format!("You reviewed {}; nothing new from others since.", when(f.my_review_at)),
         Status::NewReplies(n) | Status::NewComments(n) => {
@@ -658,6 +680,23 @@ mod tests {
         // Sending wins over the draft.
         let sent = [requested("02T10:00"), review(ME, "02T12:00", "PENDING")];
         assert_eq!(with_job(&base, &sent, "done", "h1", "02T11:00"), Status::Sent);
+    }
+
+    #[test]
+    fn auto_run_skips_are_shown() {
+        let draft = Task {
+            pr: Pr {
+                is_draft: true,
+                ..task("reviewer").pr
+            },
+            ..task("reviewer")
+        };
+        let req = [requested("02T10:00")];
+        assert_eq!(run(&draft, &req), Status::Skipped);
+        let mut cfg = Config::default();
+        cfg.auto_run.review_requested = false;
+        let f = Facts::new(&draft, &req, &[], ME, &cfg, ts(&t("20T00:00")).unwrap());
+        assert_eq!(status(&f), Status::New, "with auto-run off nothing is skipped");
     }
 
     #[test]

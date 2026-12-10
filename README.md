@@ -56,11 +56,17 @@ harkness sync                   # fetch once and print the queue
 harkness add <PR url>           # add any PR to review
 harkness review <PR url>        # draft a review with /review-pr now and print it
 harkness send <PR url>          # send the checked draft comments, after you answer y
+harkness service install        # draft new review requests in the background (macOS)
 ```
 
 In the queue, `a` asks the agent for a draft and `Enter` shows it. Check, edit or skip each
 comment, then `S` sends the checked ones as a pending review once you answer `y`. Only you can
 see a pending review; submit it on GitHub.
+
+New review requests are drafted automatically while the queue is open, or all the time once
+`harkness service install` has set up the background watcher (`harkness service status` and
+`uninstall` manage it; `harkness watch` runs the same loop in the foreground). Only requests that
+arrive after harkness first watched are drafted; `a` drafts older ones.
 
 Settings go in `~/.config/agent-harkness/config.toml`; every key is optional:
 
@@ -70,6 +76,16 @@ poll_seconds = 60
 title_max = 48              # longer titles are cut in the list
 snooze_hours = 4
 ignore_authors = []         # besides bots, whose activity never counts as new
+notify = true               # desktop notification when a draft is ready
+
+[auto_run]
+review_requested = true
+re_review_requested = true
+team_review_requested = false
+redraft_stale = true        # draft again after new commits, if you haven't sent the draft
+
+[[skip]]                    # never drafted automatically (`a` still works); repo, author or both
+repo = "org/huge-monorepo"
 
 [engine]
 command = "claude"
@@ -79,6 +95,10 @@ timeout_minutes = 30
 
 [limits]
 max_cost_per_run_usd = 10
+max_cost_per_day_usd = 20   # automatic runs stop for the day after this
+max_parallel_jobs = 2
+wait_for_quiet_minutes = 5  # let a burst of pushes or comments settle first
+max_changed_lines = 1500    # bigger PRs are only drafted when you press a
 
 [clones]                    # review in clones you have; others are cloned under the data folder
 "org/repo" = "~/code/repo"

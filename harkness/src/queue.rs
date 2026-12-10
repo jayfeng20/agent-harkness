@@ -105,7 +105,7 @@ impl Row {
     pub fn since(&self) -> Option<Ts> {
         let f = &self.facts;
         match self.status {
-            Status::New | Status::ReReview => f.request_at,
+            Status::New | Status::ReReview | Status::Skipped => f.request_at,
             Status::NewReplies(_) | Status::NewComments(_) => self.unseen_items().first().and_then(|i| ts(&i.at)),
             Status::Reviewed => f.my_review_at,
             Status::Done => f.done_at,
@@ -137,4 +137,19 @@ pub fn load(conn: &Connection, cfg: &Config, now: Ts) -> Result<Vec<Row>> {
         rows.push(Row::new(task, its, js, fs, me, cfg, now));
     }
     Ok(rows)
+}
+
+/// What agent runs that finished today (local time) cost.
+pub fn spent_today(rows: &[Row], now: Ts) -> f64 {
+    let today = now.with_timezone(&chrono::Local).date_naive();
+    rows.iter()
+        .flat_map(|r| &r.jobs)
+        .filter(|j| {
+            j.finished_at
+                .as_deref()
+                .and_then(ts)
+                .is_some_and(|t| t.with_timezone(&chrono::Local).date_naive() == today)
+        })
+        .filter_map(|j| j.cost_usd)
+        .sum()
 }

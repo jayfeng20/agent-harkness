@@ -17,7 +17,7 @@ user's explicit yes.
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, later `/respond-to-review`, `/learn-rules` | `/review-pr` done |
-| `harkness/` | One Rust binary: TUI, background watcher, CLI | TUI, drafts and sending done (M3) |
+| `harkness/` | One Rust binary: TUI, background watcher, CLI | TUI, drafts, sending, auto-run and service done (M4, M7) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
@@ -69,7 +69,7 @@ only a new review request reopens the cycle (`re-review`). Bots never count.
 | `new replies (n)` | magenta | You reviewed or commented; n comments or replies from others since |
 | `new comments (n)` | magenta | Your PR: n comments you haven't answered or seen |
 | `ci failed`, `changes requested`, `approved`, `waiting` | red, red, green, dim | Your PR's state |
-| `skipped` | dim | Filtered by your auto-run rules; `a` runs it anyway (M4) |
+| `skipped` | gray | Auto-run left it to you: a skip rule, a draft PR, or too big; `a` drafts it anyway |
 | `fyi`, `snoozed`, `done`, `merged`, `closed` | dim | Nothing needs you; `done` comes back when something new arrives |
 
 | Key | Action |
@@ -94,24 +94,36 @@ Any action that sends something off the machine asks for `y`/`n` first.
 
 ## Automatic jobs
 
+A watcher starts drafts nobody asked for yet. It runs in `harkness watch`, which `harkness
+service install` keeps running in the background with launchd, or, when no service is watching, in
+an open TUI. A lock makes sure only one of them does; the header says which.
+
 | Event | Default job |
 |---|---|
-| Review requested from you | Full draft review |
+| Review requested from you | Draft review |
+| Your review requested again, after you reviewed | Re-review, focused on what changed since |
 | Review requested from your team | Off |
-| New commits after your review | Re-review of only the new commits |
-| New comments on your PR | Draft replies and proposed fixes (in a separate worktree, never applied) |
-| New comments on PRs you're involved in | Summary, plus "needs your reply?" yes or no |
-| CI failed on your PR | Summary of the failure |
+| New commits after a draft you haven't sent (`stale`) | Draft again |
+| New comments on your PR | Draft replies and proposed fixes, never applied (M5) |
+| New comments where you're involved; CI failed on your PR | Not planned yet: the queue already shows them |
+
+New commits after you've *reviewed* start nothing; only a new review request does. Auto-run counts
+only requests that arrive after harkness first watched, so the first start doesn't draft every old
+request at once; `a` drafts those. A PR is drafted once it has been quiet for
+`wait_for_quiet_minutes`, at most `max_parallel_jobs` at a time, and not after the day's finished
+runs have cost `max_cost_per_day_usd`. PRs that match a `[[skip]]` rule, drafts and PRs over
+`max_changed_lines` show as `skipped`, with the reason; `a` still drafts them. When a draft is
+ready, a desktop notification says so (`notify = false` turns that off).
 
 ```toml
 # ~/.config/agent-harkness/config.toml
+notify = true
+
 [auto_run]
-review_requested            = "full-review"
-team_review_requested       = "off"
-new_commits_after_my_review = "re-review"
-comments_on_my_pr           = "draft-replies"
-comments_where_involved     = "summary"
-ci_failed_on_my_pr          = "summary"
+review_requested      = true
+re_review_requested   = true
+team_review_requested = false
+redraft_stale         = true
 
 [limits]
 wait_for_quiet_minutes = 5
@@ -151,8 +163,8 @@ timeout_minutes = 30
 - **Auth.** Jobs use the agent's own login by default. `harkness` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
   on whatever hosts it's logged into; if a host isn't, `harkness` asks you to run `gh auth login`.
-- **Staleness.** Each draft is tied to the PR's head commit. New commits mark it `stale`; M4 will
-  queue a re-draft after the quiet period.
+- **Staleness.** Each draft is tied to the PR's head commit. New commits mark it `stale`, and
+  auto-run drafts it again after the quiet period.
 - **Untrusted input.** PR text can contain instructions aimed at the agent. Jobs get tools that
   read and nothing that posts. That's a guard, not a sandbox: an allowed command with the wrong
   options can still run programs. So the list leaves out `git grep` (`-O<cmd>` runs a command, in
