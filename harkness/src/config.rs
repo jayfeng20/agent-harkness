@@ -1,0 +1,96 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+/// `~/.config/agent-harkness/config.toml`. Every field is optional.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// GitHub hosts to watch; each must be logged in with `gh auth login`.
+    pub hosts: Vec<String>,
+    pub poll_seconds: u64,
+    /// Titles longer than this are cut in the list; expand a row or press `w` to see them.
+    pub title_max: usize,
+    pub snooze_hours: i64,
+    /// Comment authors whose activity never makes a task "new" again (bots are always ignored).
+    pub ignore_authors: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hosts: vec!["github.com".into()],
+            poll_seconds: 60,
+            title_max: 48,
+            snooze_hours: 4,
+            ignore_authors: vec![],
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let path = config_dir().join("config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn ignores(&self, login: &str) -> bool {
+        login.ends_with("[bot]") || self.ignore_authors.iter().any(|a| a == login)
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// XDG paths on every OS, so the locations in the README hold on macOS too.
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"))
+        .join("agent-harkness")
+}
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/share"))
+        .join("agent-harkness")
+}
+
+pub fn db_path() -> PathBuf {
+    data_dir().join("harkness.db")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.title_max, 48);
+        assert_eq!(c.hosts, ["github.com"]);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(toml::from_str::<Config>("titel_max = 3").is_err());
+    }
+
+    #[test]
+    fn bots_are_ignored() {
+        let c = Config {
+            ignore_authors: vec!["ci-helper".into()],
+            ..Config::default()
+        };
+        assert!(c.ignores("dependabot[bot]"));
+        assert!(c.ignores("ci-helper"));
+        assert!(!c.ignores("alice"));
+    }
+}

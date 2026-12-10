@@ -44,6 +44,28 @@ also loads.
 
 In Codex, ask it to use the `review-pr` skill on a PR.
 
+## harkness
+
+The queue for all of it, in the terminal. It reads GitHub through `gh`, so it works with every
+host you've run `gh auth login` for.
+
+```bash
+cargo install --path harkness   # needs Rust; puts `harkness` on your PATH
+harkness                        # open the queue; ? shows the keys
+harkness sync                   # fetch once and print the queue
+harkness add <PR url>           # add any PR to review
+```
+
+Settings go in `~/.config/agent-harkness/config.toml`; every key is optional:
+
+```toml
+hosts = ["github.com"]
+poll_seconds = 60
+title_max = 48              # longer titles are cut in the list
+snooze_hours = 4
+ignore_authors = []         # besides bots, whose activity never counts as new
+```
+
 ## Your data stays local
 
 This repo holds only generic rules, skills and tools. Everything the harness learns or stores

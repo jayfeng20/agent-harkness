@@ -9,6 +9,8 @@ without the user's explicit yes.
   and `~/.codex/AGENTS.md`. It's public: rules with private details go in `~/.claude/rules/`.
 - `harnesses/<name>/`: one harness per folder. Skills live in `skills/<skill>/SKILL.md` (Agent
   Skills format) and are linked to `~/.claude/skills/` and `~/.agents/skills/`.
+- `harkness/`: the Rust TUI and watcher. Check changes with `cargo test` and
+  `cargo clippy --all-targets`; try them in tmux against a throwaway `XDG_DATA_HOME`.
 - `docs/design.md`: decisions, UX and milestones. Update it when a decision changes.
 - `install.sh`: links everything. `--dry-run` shows what it would do.
 
