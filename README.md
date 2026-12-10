@@ -54,7 +54,13 @@ cargo install --path harkness   # needs Rust; puts `harkness` on your PATH
 harkness                        # open the queue; ? shows the keys
 harkness sync                   # fetch once and print the queue
 harkness add <PR url>           # add any PR to review
+harkness review <PR url>        # draft a review with /review-pr now and print it
+harkness send <PR url>          # send the checked draft comments, after you answer y
 ```
+
+In the queue, `a` asks the agent for a draft and `Enter` shows it. Check, edit or skip each
+comment, then `S` sends the checked ones as a pending review once you answer `y`. Only you can
+see a pending review; submit it on GitHub.
 
 Settings go in `~/.config/agent-harkness/config.toml`; every key is optional:
 
@@ -64,6 +70,18 @@ poll_seconds = 60
 title_max = 48              # longer titles are cut in the list
 snooze_hours = 4
 ignore_authors = []         # besides bots, whose activity never counts as new
+
+[engine]
+command = "claude"
+model = "claude-opus-5-5"
+use_api_key = false         # jobs use Claude Code's own login; ANTHROPIC_API_KEY is removed
+timeout_minutes = 30
+
+[limits]
+max_cost_per_run_usd = 3
+
+[clones]                    # review in clones you have; others are cloned under the data folder
+"org/repo" = "~/code/repo"
 ```
 
 ## Your data stays local

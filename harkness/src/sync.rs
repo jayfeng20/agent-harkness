@@ -3,6 +3,7 @@ use rusqlite::Connection;
 
 use crate::db;
 use crate::github::{self, Found};
+use crate::send;
 use crate::status::Role;
 use crate::util::{fmt_ts, now};
 
@@ -66,6 +67,7 @@ pub fn sync_host(conn: &Connection, host: &str) -> Result<usize> {
     }
     db::set_meta(&tx, &format!("synced:{host}"), &now)?;
     tx.commit()?;
+    send::read_back(conn, host)?;
     Ok(prs.len())
 }
 

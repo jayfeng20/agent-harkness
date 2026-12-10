@@ -1,17 +1,22 @@
 mod config;
 mod db;
 mod github;
+mod jobs;
 mod queue;
+mod send;
 mod status;
 mod sync;
 mod tui;
 mod util;
 
-use anyhow::Result;
+use std::io::Write;
+
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
 
 use crate::config::Config;
+use crate::queue::Row;
 use crate::status::Tab;
 use crate::util::{ago, now, truncate};
 
@@ -35,6 +40,10 @@ enum Cmd {
     },
     /// Add any PR to review, by URL
     Add { url: String },
+    /// Draft a review of a PR now with /review-pr, and print it
+    Review { url: String },
+    /// Send a PR's checked draft comments as a pending review, after you confirm
+    Send { url: String },
 }
 
 fn main() -> Result<()> {
@@ -54,6 +63,118 @@ fn main() -> Result<()> {
         Cmd::Add { url } => {
             sync::add(&conn, &url)?;
             print_list(&conn, &cfg, false)
+        }
+        Cmd::Review { url } => {
+            let id = sync::add(&conn, &url)?;
+            let row = load_row(&conn, &cfg, id)?;
+            let kind = if row.facts.my_review_at.is_some() {
+                "re-review"
+            } else {
+                "review"
+            };
+            let job_id = jobs::enqueue(&conn, &row.task, kind)?;
+            eprintln!(
+                "Drafting a {kind} of {} (job {job_id}); progress: {}",
+                row.task.key(),
+                jobs::job_dir(job_id).join("stream.jsonl").display()
+            );
+            jobs::run(&conn, &cfg, job_id)?;
+            print_draft(&load_row(&conn, &cfg, id)?);
+            Ok(())
+        }
+        Cmd::Send { url } => {
+            let (host, repo, number) = github::parse_pr_url(&url).context("expected a PR URL")?;
+            let task =
+                db::task_by_key(&conn, &host, &repo, number)?.context("not in the queue; run harkness review first")?;
+            let row = load_row(&conn, &cfg, task.id)?;
+            let job = row.draft_job().context("no draft yet; run harkness review first")?;
+            let checked = send::pending(&conn, job)?;
+            if checked.is_empty() {
+                bail!("nothing is checked to send");
+            }
+            for f in &checked {
+                println!("{}:{}  {}", f.path, f.line, f.body());
+            }
+            if confirm(&format!(
+                "Send {} comments to {} as a pending review?",
+                checked.len(),
+                row.task.key()
+            ))? {
+                let n = send::send(&conn, &row.task, job)?;
+                println!(
+                    "Sent {n} comments as a pending review. Submit it on GitHub: {}",
+                    row.task.pr.url
+                );
+            } else {
+                println!("Nothing sent.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn load_row(conn: &Connection, cfg: &Config, id: i64) -> Result<Row> {
+    queue::load(conn, cfg, now())?
+        .into_iter()
+        .find(|r| r.task.id == id)
+        .context("task is gone")
+}
+
+/// Asks until the answer is y or n.
+fn confirm(question: &str) -> Result<bool> {
+    loop {
+        print!("{question} (y/n) ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0 {
+            return Ok(false);
+        }
+        match answer.trim() {
+            "y" => return Ok(true),
+            "n" => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
+fn print_draft(row: &Row) {
+    let Some(job) = row.latest_job() else { return };
+    if job.status != "done" {
+        println!("{}: {}", job.status, job.error.as_deref().unwrap_or(""));
+        return;
+    }
+    let out = job.output.clone().unwrap_or_default();
+    let v = &out["verdict"];
+    println!(
+        "\n{} ({}): {}  [${:.2}]",
+        v["kind"].as_str().unwrap_or("?"),
+        v["confidence"],
+        v["why"].as_str().unwrap_or(""),
+        job.cost_usd.unwrap_or(0.0)
+    );
+    for f in &row.findings {
+        println!(
+            "\n{}. {} · {}  {}:{}\n   {}\n   Comment: {}",
+            f.n,
+            f.severity,
+            f.label,
+            f.path,
+            f.line,
+            f.claim,
+            f.body()
+        );
+    }
+    for (title, key) in [
+        ("Check yourself", "check_yourself"),
+        ("Ask the author", "ask_author"),
+        ("Nits", "nits"),
+    ] {
+        let list = out[key].as_array().cloned().unwrap_or_default();
+        if !list.is_empty() {
+            println!("\n{title}:");
+            for x in list {
+                println!("  - {}", x.as_str().unwrap_or(""));
+            }
         }
     }
 }

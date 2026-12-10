@@ -2,19 +2,22 @@ mod view;
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 use rusqlite::Connection;
 
 use crate::config::{self, Config};
-use crate::db::{self, Field};
+use crate::db::{self, Field, Finding};
+use crate::jobs;
 use crate::queue::{self, Row};
+use crate::send;
 use crate::status::{Status, Tab};
 use crate::sync;
 use crate::util::{Ts, fmt_ts, now, ts};
@@ -31,23 +34,40 @@ pub enum Mode {
     Filter,
     Command,
     Help,
+    /// Waiting for y or n; nothing else answers.
+    Confirm,
+    /// Waiting for a rejection reason key.
+    Reason,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Overview,
+    Draft,
+    Explanation,
     Activity,
     History,
+    Log,
 }
 
 impl Section {
-    pub const ALL: [Section; 3] = [Section::Overview, Section::Activity, Section::History];
+    pub const ALL: [Section; 6] = [
+        Section::Overview,
+        Section::Draft,
+        Section::Explanation,
+        Section::Activity,
+        Section::History,
+        Section::Log,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Section::Overview => "Overview",
+            Section::Draft => "Draft",
+            Section::Explanation => "Explanation",
             Section::Activity => "Activity",
             Section::History => "History",
+            Section::Log => "Log",
         }
     }
 }
@@ -57,6 +77,19 @@ pub struct Detail {
     pub task_id: i64,
     pub section: Section,
     pub scroll: u16,
+    /// Selected finding in the Draft section.
+    pub finding: usize,
+}
+
+/// Something that needs y/n before it happens.
+pub enum Action {
+    Send { task_id: i64, job_id: i64 },
+}
+
+/// Something that needs the whole terminal: the TUI steps aside until it exits.
+enum Suspend {
+    Edit { finding: Box<Finding>, job_id: i64 },
+    Claude { session: String, dir: PathBuf },
 }
 
 pub struct App {
@@ -75,15 +108,19 @@ pub struct App {
     pub filter: String,
     pub message: Option<String>,
     pub detail: Option<Detail>,
+    /// The question and action while `Mode::Confirm`.
+    pub confirm: Option<(String, Action)>,
     /// Task cut with `dd`, waiting for `p`/`P`.
     pub cut: Option<i64>,
     pending: Option<char>,
+    suspend: Option<Suspend>,
     /// Each entry restores the fields one action changed.
     undo: Vec<Vec<(i64, Field)>>,
     pub sync: Arc<Mutex<SyncInfo>>,
     sync_now: Sender<()>,
     pub logins: Vec<String>,
     pub synced_at: Option<Ts>,
+    pub spent_today: f64,
     pub now: Ts,
     quit: bool,
 }
@@ -106,13 +143,16 @@ pub fn run(cfg: Config) -> Result<()> {
         filter: String::new(),
         message: None,
         detail: None,
+        confirm: None,
         cut: None,
         pending: None,
+        suspend: None,
         undo: vec![],
         sync,
         sync_now,
         logins: vec![],
         synced_at: None,
+        spent_today: 0.0,
         now: now(),
         quit: false,
     };
@@ -122,7 +162,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut last_reload = std::time::Instant::now();
         while !app.quit {
-            // Another thread or process may have written; re-read about once a second.
+            // Other threads and processes write too; re-read about once a second.
             if last_reload.elapsed() > Duration::from_secs(1) {
                 app.reload()?;
                 last_reload = std::time::Instant::now();
@@ -134,6 +174,16 @@ pub fn run(cfg: Config) -> Result<()> {
                 && let Err(e) = app.on_key(k)
             {
                 app.message = Some(format!("error: {e:#}"));
+            }
+            if let Some(s) = app.suspend.take() {
+                ratatui::restore();
+                let r = app.run_suspended(s);
+                terminal = ratatui::init();
+                terminal.clear()?;
+                if let Err(e) = r {
+                    app.message = Some(format!("error: {e:#}"));
+                }
+                app.reload()?;
             }
         }
         Ok(())
@@ -178,24 +228,33 @@ impl App {
         let keep = self.selected().map(|r| r.task.id);
         self.now = now();
         self.rows = queue::load(&self.conn, &self.cfg, self.now)?;
+        let meta = |key: String| db::get_meta(&self.conn, &key).ok().flatten();
         self.logins = self
             .cfg
             .hosts
             .iter()
-            .filter_map(|h| {
-                db::get_meta(&self.conn, &format!("login:{h}"))
-                    .ok()
-                    .flatten()
-                    .map(|l| format!("{l}@{h}"))
-            })
+            .filter_map(|h| meta(format!("login:{h}")).map(|l| format!("{l}@{h}")))
             .collect();
         self.synced_at = self
             .cfg
             .hosts
             .iter()
-            .filter_map(|h| db::get_meta(&self.conn, &format!("synced:{h}")).ok().flatten())
+            .filter_map(|h| meta(format!("synced:{h}")))
             .filter_map(|s| ts(&s))
             .min();
+        let today = self.now.with_timezone(&chrono::Local).date_naive();
+        self.spent_today = self
+            .rows
+            .iter()
+            .flat_map(|r| &r.jobs)
+            .filter(|j| {
+                j.finished_at
+                    .as_deref()
+                    .and_then(ts)
+                    .is_some_and(|t| t.with_timezone(&chrono::Local).date_naive() == today)
+            })
+            .filter_map(|j| j.cost_usd)
+            .sum();
         if let Some(id) = keep
             && let Some(pos) = self.visible().iter().position(|&i| self.rows[i].task.id == id)
         {
@@ -241,6 +300,15 @@ impl App {
         self.rows.iter().find(|r| r.task.id == id)
     }
 
+    /// The task keys act on: the open detail view's, else the cursor's.
+    fn current(&self) -> Option<&Row> {
+        if self.detail.is_some() {
+            self.detail_row()
+        } else {
+            self.selected()
+        }
+    }
+
     /// Applies field changes and records how to undo them.
     fn change(&mut self, changes: Vec<(i64, Field)>) -> Result<()> {
         let mut inverse = vec![];
@@ -272,7 +340,16 @@ impl App {
                 return Ok(());
             }
             Mode::Filter | Mode::Command => return self.on_input_key(k),
+            Mode::Confirm => return self.on_confirm_key(k),
+            Mode::Reason => return self.on_reason_key(k),
             Mode::Normal => {}
+        }
+        // Keys that work the same in the list and in the detail view.
+        match k.code {
+            KeyCode::Char('a') => return self.start_job(),
+            KeyCode::Char('S') => return self.ask_send(),
+            KeyCode::Char('c') => return self.continue_in_claude(),
+            _ => {}
         }
         if self.detail.is_some() {
             return self.on_detail_key(k);
@@ -312,10 +389,17 @@ impl App {
             (_, KeyCode::Char('h') | KeyCode::Left) => self.toggle_expand(Some(false)),
             (_, KeyCode::Enter) => {
                 if let Some(r) = self.selected() {
+                    // Open on the draft when there is one: that's what needs deciding.
+                    let section = if r.draft_job().is_some() {
+                        Section::Draft
+                    } else {
+                        Section::Overview
+                    };
                     self.detail = Some(Detail {
                         task_id: r.task.id,
-                        section: Section::Overview,
+                        section,
                         scroll: 0,
+                        finding: 0,
                     });
                 }
             }
@@ -343,23 +427,50 @@ impl App {
 
     fn on_detail_key(&mut self, k: KeyEvent) -> Result<()> {
         let pending = self.pending.take();
+        let findings = self.detail_row().map(|r| r.findings.len()).unwrap_or(0);
         let Some(d) = self.detail.as_mut() else { return Ok(()) };
         let idx = Section::ALL.iter().position(|s| *s == d.section).unwrap_or(0);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let in_draft = d.section == Section::Draft && findings > 0;
         match (pending, k.code) {
             (Some('y'), KeyCode::Char('y')) => {
                 let url = self.detail_row().map(|r| r.task.pr.url.clone());
                 self.copy_link(url);
             }
-            (Some('g'), KeyCode::Char('g')) => d.scroll = 0,
+            (Some('g'), KeyCode::Char('g')) => {
+                d.scroll = 0;
+                d.finding = 0;
+            }
             (_, KeyCode::Char(c @ ('y' | 'g'))) => self.pending = Some(c),
             (_, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace) => self.close_detail()?,
-            (_, KeyCode::Tab) => d.section = Section::ALL[(idx + 1) % Section::ALL.len()],
-            (_, KeyCode::BackTab) => d.section = Section::ALL[(idx + Section::ALL.len() - 1) % Section::ALL.len()],
+            (_, KeyCode::Tab) => {
+                d.section = Section::ALL[(idx + 1) % Section::ALL.len()];
+                d.scroll = 0;
+            }
+            (_, KeyCode::BackTab) => {
+                d.section = Section::ALL[(idx + Section::ALL.len() - 1) % Section::ALL.len()];
+                d.scroll = 0;
+            }
             (_, KeyCode::Char(c @ '1'..='9')) => {
                 if let Some(s) = Section::ALL.get(c as usize - '1' as usize) {
                     d.section = *s;
                     d.scroll = 0;
+                }
+            }
+            (_, KeyCode::Char('j') | KeyCode::Down) if in_draft => d.finding = (d.finding + 1).min(findings - 1),
+            (_, KeyCode::Char('k') | KeyCode::Up) if in_draft => d.finding = d.finding.saturating_sub(1),
+            (_, KeyCode::Char(' ')) if in_draft => self.toggle_post()?,
+            (_, KeyCode::Char('e')) if in_draft => {
+                if let Some((finding, job_id)) = self.selected_finding() {
+                    self.suspend = Some(Suspend::Edit {
+                        finding: Box::new(finding),
+                        job_id,
+                    });
+                }
+            }
+            (_, KeyCode::Char('r')) if in_draft => {
+                if self.selected_finding().is_some() {
+                    self.mode = Mode::Reason;
                 }
             }
             (_, KeyCode::Char('d')) if ctrl => d.scroll = d.scroll.saturating_add(10),
@@ -368,7 +479,10 @@ impl App {
             (_, KeyCode::Char('k') | KeyCode::Up) => d.scroll = d.scroll.saturating_sub(1),
             (_, KeyCode::PageDown) => d.scroll = d.scroll.saturating_add(10),
             (_, KeyCode::PageUp) => d.scroll = d.scroll.saturating_sub(10),
-            (_, KeyCode::Char('G')) => d.scroll = u16::MAX / 2,
+            (_, KeyCode::Char('G')) => {
+                d.scroll = u16::MAX / 2;
+                d.finding = findings.saturating_sub(1);
+            }
             (_, KeyCode::Char('o')) => {
                 let url = self.detail_row().map(|r| r.task.pr.url.clone());
                 self.open(url);
@@ -385,6 +499,196 @@ impl App {
             self.change(vec![(d.task_id, Field::SeenAt(Some(fmt_ts(now()))))])?;
         }
         Ok(())
+    }
+
+    fn selected_finding(&self) -> Option<(Finding, i64)> {
+        let row = self.detail_row()?;
+        let f = row.findings.get(self.detail.as_ref()?.finding)?;
+        Some((f.clone(), f.job_id))
+    }
+
+    fn save_finding(&mut self, f: &Finding) -> Result<()> {
+        if f.sent_at.is_some() {
+            self.message = Some("already sent; change it on GitHub".into());
+            return Ok(());
+        }
+        db::update_finding(&self.conn, f)?;
+        self.reload()
+    }
+
+    fn toggle_post(&mut self) -> Result<()> {
+        let Some((mut f, _)) = self.selected_finding() else {
+            return Ok(());
+        };
+        f.post = !f.post;
+        if f.post {
+            f.reason = None;
+        }
+        self.save_finding(&f)
+    }
+
+    fn on_reason_key(&mut self, k: KeyEvent) -> Result<()> {
+        self.mode = Mode::Normal;
+        let reason = match k.code {
+            KeyCode::Char('w') => "wrong",
+            KeyCode::Char('i') => "intentional",
+            KeyCode::Char('n') => "not now",
+            KeyCode::Char('t') => "taste",
+            _ => return Ok(()),
+        };
+        let Some((mut f, _)) = self.selected_finding() else {
+            return Ok(());
+        };
+        f.reason = Some(reason.into());
+        f.post = false;
+        self.save_finding(&f)
+    }
+
+    fn on_confirm_key(&mut self, k: KeyEvent) -> Result<()> {
+        // Only an explicit y sends; n or Esc cancels; anything else keeps asking.
+        match k.code {
+            KeyCode::Char('y') => {
+                self.mode = Mode::Normal;
+                if let Some((_, action)) = self.confirm.take() {
+                    self.act(action)?;
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.confirm = None;
+                self.message = Some("nothing sent".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Send { task_id, job_id } => {
+                let task = db::task(&self.conn, task_id)?.context("task is gone")?;
+                let job = db::job(&self.conn, job_id)?;
+                self.message = Some("sending…".into());
+                let n = send::send(&self.conn, &task, &job)?;
+                self.message = Some(format!(
+                    "sent {n} comments as a pending review; submit it on GitHub (o opens it)"
+                ));
+                self.reload()
+            }
+        }
+    }
+
+    fn ask_send(&mut self) -> Result<()> {
+        let Some(row) = self.current() else { return Ok(()) };
+        let Some(job) = row.draft_job() else {
+            self.message = Some("no draft yet; a asks the agent for one".into());
+            return Ok(());
+        };
+        let n = send::pending(&self.conn, job)?.len();
+        if n == 0 {
+            self.message = Some("nothing is checked to send".into());
+            return Ok(());
+        }
+        let stale = if job.head_sha != row.task.pr.head_sha {
+            "The draft is for an older commit. "
+        } else {
+            ""
+        };
+        let question = format!("{stale}Send {n} comments to {} as a pending review?", row.task.key());
+        self.confirm = Some((
+            question,
+            Action::Send {
+                task_id: row.task.id,
+                job_id: job.id,
+            },
+        ));
+        self.mode = Mode::Confirm;
+        Ok(())
+    }
+
+    fn start_job(&mut self) -> Result<()> {
+        let Some(row) = self.current() else { return Ok(()) };
+        if row
+            .latest_job()
+            .is_some_and(|j| j.status == "queued" || j.status == "running")
+        {
+            self.message = Some("the agent is already on it".into());
+            return Ok(());
+        }
+        let kind = if row.facts.my_review_at.is_some() && row.facts.cycle_open() {
+            "re-review"
+        } else {
+            "review"
+        };
+        let job_id = jobs::enqueue(&self.conn, &row.task, kind)?;
+        let cfg = self.cfg.clone();
+        std::thread::spawn(move || {
+            // Failures are recorded on the job and shown in the Log view.
+            if let Ok(conn) = db::open(&config::db_path()) {
+                let _ = jobs::run(&conn, &cfg, job_id);
+            }
+        });
+        self.message = Some(format!("drafting a {kind}; the status changes when it's ready"));
+        self.reload()
+    }
+
+    fn continue_in_claude(&mut self) -> Result<()> {
+        let Some(row) = self.current() else { return Ok(()) };
+        let job = row
+            .jobs
+            .iter()
+            .rev()
+            .find(|j| j.session_id.is_some() && j.clone_dir.is_some());
+        match job {
+            Some(j) => {
+                self.suspend = Some(Suspend::Claude {
+                    session: j.session_id.clone().unwrap(),
+                    dir: PathBuf::from(j.clone_dir.clone().unwrap()),
+                });
+            }
+            None => self.message = Some("no agent session to continue yet; a starts one".into()),
+        }
+        Ok(())
+    }
+
+    fn run_suspended(&mut self, s: Suspend) -> Result<()> {
+        match s {
+            Suspend::Edit { mut finding, job_id } => {
+                let path = jobs::job_dir(job_id).join(format!("edit-{}.md", finding.n));
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, finding.body())?;
+                let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+                // $EDITOR may carry arguments ("code -w"), so let the shell split it.
+                let status = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("{editor} \"$1\""))
+                    .arg("sh")
+                    .arg(&path)
+                    .status()?;
+                if !status.success() {
+                    anyhow::bail!("{editor} exited with {status}");
+                }
+                let text = std::fs::read_to_string(&path)?.trim_end().to_string();
+                if text != finding.comment.trim_end() {
+                    finding.edited = Some(text);
+                    finding.post = true;
+                    finding.reason = None;
+                }
+                self.save_finding(&finding)
+            }
+            Suspend::Claude { session, dir } => {
+                println!(
+                    "Continuing the agent's session in {} (exit Claude to come back)…",
+                    dir.display()
+                );
+                Command::new(&self.cfg.engine.command)
+                    .arg("--resume")
+                    .arg(session)
+                    .current_dir(dir)
+                    .status()?;
+                Ok(())
+            }
+        }
     }
 
     fn on_input_key(&mut self, k: KeyEvent) -> Result<()> {
@@ -438,7 +742,7 @@ impl App {
                     .iter()
                     .position(|&i| self.rows[i].task.id == id)
                     .unwrap_or(0);
-                self.message = Some("added".into());
+                self.message = Some("added; a asks the agent for a draft".into());
             }
             "help" => self.mode = Mode::Help,
             "" => {}
@@ -565,13 +869,13 @@ impl App {
 
     fn copy_link(&mut self, url: Option<String>) {
         let Some(url) = url else { return };
-        let copier = if cfg!(target_os = "macos") {
-            ("pbcopy", vec![])
+        let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+            ("pbcopy", &[])
         } else {
-            ("xclip", vec!["-selection", "clipboard"])
+            ("xclip", &["-selection", "clipboard"])
         };
-        let ok = Command::new(copier.0)
-            .args(&copier.1)
+        let ok = Command::new(cmd)
+            .args(args)
             .stdin(Stdio::piped())
             .spawn()
             .and_then(|mut c| {
@@ -582,7 +886,7 @@ impl App {
         self.message = Some(if ok {
             format!("copied {url}")
         } else {
-            format!("couldn't run {}", copier.0)
+            format!("couldn't run {cmd}")
         });
     }
 }

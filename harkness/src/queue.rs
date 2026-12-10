@@ -4,7 +4,8 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use crate::config::Config;
-use crate::db::{self, Item, Task};
+use crate::db::{self, Finding, Item, Job, Task};
+use crate::jobs;
 use crate::status::{self, Facts, Role, Status, Tab};
 use crate::util::{Ts, ts};
 
@@ -15,13 +16,25 @@ pub struct Row {
     pub status: Status,
     pub tab: Tab,
     pub me: String,
+    /// Every agent run on this task, oldest first.
+    pub jobs: Vec<Job>,
+    /// The latest finished draft's findings.
+    pub findings: Vec<Finding>,
     /// Indexes into `items` of activity from others you haven't seen, oldest first.
     unseen: Vec<usize>,
 }
 
 impl Row {
-    pub fn new(task: Task, items: Vec<Item>, me: String, cfg: &Config, now: Ts) -> Row {
-        let facts = Facts::new(&task, &items, &me, cfg, now);
+    pub fn new(
+        task: Task,
+        items: Vec<Item>,
+        jobs: Vec<Job>,
+        findings: Vec<Finding>,
+        me: String,
+        cfg: &Config,
+        now: Ts,
+    ) -> Row {
+        let facts = Facts::new(&task, &items, &jobs, &me, cfg, now);
         let status = status::status(&facts);
         let tab = status::tab(facts.role, status);
         let unseen = items
@@ -32,8 +45,8 @@ impl Row {
             .filter(|(_, i)| i.kind != "review" || !i.body.trim().is_empty())
             .filter(|(_, i)| ts(&i.at).is_some_and(|t| facts.is_unseen(t)))
             .map(|(n, _)| n)
-            // Before you've engaged at all, everything is unread; marking it all is just noise.
-            .filter(|_| status != Status::New)
+            // Before you've engaged with a PR you review, everything is unread; marking it all is noise.
+            .filter(|_| !facts.role.reviews() || facts.engaged())
             .collect();
         Row {
             task,
@@ -42,8 +55,19 @@ impl Row {
             status,
             tab,
             me,
+            jobs,
+            findings,
             unseen,
         }
+    }
+
+    pub fn latest_job(&self) -> Option<&Job> {
+        self.jobs.last()
+    }
+
+    /// The latest job that produced a draft.
+    pub fn draft_job(&self) -> Option<&Job> {
+        self.jobs.iter().rev().find(|j| j.status == "done")
     }
 
     pub fn type_label(&self) -> &'static str {
@@ -85,6 +109,10 @@ impl Row {
             Status::NewReplies(_) | Status::NewComments(_) => self.unseen_items().first().and_then(|i| ts(&i.at)),
             Status::Reviewed => f.my_review_at,
             Status::Done => f.done_at,
+            Status::Queued | Status::Drafting => self.latest_job().and_then(|j| ts(&j.created_at)),
+            Status::DraftReady | Status::Stale | Status::Failed => {
+                self.latest_job().and_then(|j| j.finished_at.as_deref()).and_then(ts)
+            }
             _ => ts(&self.task.pr.updated_at),
         }
     }
@@ -92,11 +120,21 @@ impl Row {
 
 pub fn load(conn: &Connection, cfg: &Config, now: Ts) -> Result<Vec<Row>> {
     let mut items = db::items(conn)?;
+    let mut jobs = db::jobs(conn)?;
+    jobs::reap_orphans(conn, &jobs.values().flatten().cloned().collect::<Vec<_>>())?;
+    let mut findings = db::findings(conn)?;
     let mut rows = vec![];
     for task in db::tasks(conn)? {
         let me = db::get_meta(conn, &format!("login:{}", task.pr.host))?.unwrap_or_default();
         let its = items.remove(&task.id).unwrap_or_default();
-        rows.push(Row::new(task, its, me, cfg, now));
+        let js = jobs.remove(&task.id).unwrap_or_default();
+        let fs = js
+            .iter()
+            .rev()
+            .find(|j| j.status == "done")
+            .and_then(|j| findings.remove(&j.id))
+            .unwrap_or_default();
+        rows.push(Row::new(task, its, js, fs, me, cfg, now));
     }
     Ok(rows)
 }

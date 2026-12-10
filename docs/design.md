@@ -17,7 +17,7 @@ user's explicit yes.
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, later `/respond-to-review`, `/learn-rules` | `/review-pr` done |
-| `harkness/` | One Rust binary: TUI, background watcher, CLI | read-only TUI done (M2) |
+| `harkness/` | One Rust binary: TUI, background watcher, CLI | TUI, drafts and sending done (M3) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
@@ -47,8 +47,10 @@ them whole. A header shows the account, the last sync and any sync error.
 
 - `space` expands a task in place: the whole title, why it has its status, and its latest items,
   with ● on anything new since you last looked.
-- `Enter` opens it full screen, k9s style: **overview**, **activity** (every comment in full),
-  **history** (requests, reviews, commits; later drafts and sends). Leaving marks it all seen.
+- `Enter` opens it full screen, k9s style: **overview**, **draft** (the agent's verdict and
+  numbered comments, each checked to send or skipped), **explanation** (what the PR does and why),
+  **activity** (every comment in full), **history** (requests, reviews, commits, agent runs) and
+  **log** (every agent run and what it did, step by step). Leaving marks it all seen.
 
 For a PR you review, a review request opens a cycle and your submitted review closes it. After
 that, only comments and replies from others count as new; new commits alone change nothing, and
@@ -58,10 +60,10 @@ only a new review request reopens the cycle (`re-review`). Bots never count.
 |---|---|---|
 | `new` | blue | Review requested; you haven't reviewed it |
 | `re-review` | light blue | You reviewed; your review was requested again |
-| `queued`, `drafting` | gray, yellow | Agent waiting or running (M3) |
-| `draft ready` | green | The agent's review is ready for you (M3) |
-| `stale` | orange | New commits since the draft (M3) |
-| `failed` | red | The agent run failed; the log says why (M3) |
+| `queued`, `drafting` | yellow | Agent waiting or running |
+| `draft ready` | green | The agent's review is ready for you |
+| `stale` | orange | New commits since the draft |
+| `failed` | red | The agent run failed; the log says why |
 | `sent` | cyan | Your pending review is on GitHub; submit it there |
 | `reviewed` | dim | You reviewed; nothing new from others since |
 | `new replies (n)` | magenta | You reviewed or commented; n comments or replies from others since |
@@ -78,15 +80,15 @@ only a new review request reopens the cycle (`re-review`). Bots never count.
 | `gg`/`G`, `u` | Top or bottom, undo |
 | `Tab`, `Shift-Tab` | Switch tabs |
 | `space`, `l`/`h` | Expand or collapse a task's items |
-| `Enter` | Open details; `1`-`3` or `Tab` switch sections, `Esc` goes back |
+| `Enter` | Open details; `1`-`6` or `Tab` switch sections, `Esc` goes back |
 | `w` | Show whole titles |
 | `o`, `yy` | Open in browser, copy link |
 | `x`, `s` | Done, snooze |
 | `R`, `/`, `?`, `q` | Sync now, filter, help, quit |
 | `:add <url>`, `:sync` | Add any PR to review, sync |
-| `space` (in a draft), `e`, `r` | Toggle a comment between post and skip, edit it in `$EDITOR`, give a rejection reason: **w**rong, **i**ntentional, **n**ot now, **t**aste (M3) |
-| `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt (M3) |
-| `a`, `c` | Run the agent now, continue in Claude (`claude --resume <session>`) (M3) |
+| `j`/`k`, `space`, `e`, `r` (in a draft) | Select a comment, check or uncheck it for sending, edit it in `$EDITOR`, skip it with a reason: **w**rong, **i**ntentional, **n**ot now, **t**aste |
+| `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt |
+| `a`, `c` | Run the agent now, continue its session in Claude Code (`claude --resume <session>`) |
 
 Any action that sends something off the machine asks for `y`/`n` first.
 
@@ -124,19 +126,29 @@ repo = "org/huge-monorepo"
 author = "dependabot[bot]"
 
 [engine]
-command     = "claude"          # or "codex"
-model       = "claude-opus-5-5"
-use_api_key = false             # default: the agent's own login
+command         = "claude"      # Claude Code; a Codex engine may come later
+model           = "claude-opus-5-5"
+use_api_key     = false         # default: the agent's own login
+timeout_minutes = 30
+
+[clones]                        # optional: review in clones you already have
+"org/api" = "~/code/api"
 ```
 
-- **Engine.** Jobs run the same skills headlessly: `claude -p "/review-pr <url>"
-  --output-format json --json-schema <findings schema> --max-budget-usd <cap> --allowedTools
-  <read-only list>`. Jobs never get write or posting tools.
+- **Engine.** Jobs run the same skills headlessly, in a clone of the PR's repo (one you name in
+  `[clones]`, else one `harkness` keeps under its data folder): `claude -p "/review-pr <url> (notes)"
+  --output-format stream-json --json-schema <findings schema> --max-budget-usd <cap>
+  --allowedTools <read-only list>`. The notes give the clone, a file with the PR's comments, your
+  personal rules for the repo, and for a re-review the commit you last reviewed. Jobs never get
+  write or posting tools, not even `gh api`, which can POST.
+- **Sending.** `S` creates a *pending* review on the commit the agent read. Comments on lines
+  outside the diff, which GitHub rejects inline, go in the review body. Sync later reads the
+  submitted review back and records each comment as kept, edited, deleted or discarded.
 - **Auth.** Jobs use the agent's own login by default. `harkness` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
   on whatever hosts it's logged into; if a host isn't, `harkness` asks you to run `gh auth login`.
-- **Staleness.** Each draft is tied to the PR's head commit and latest comment. New activity marks
-  it `stale` and queues a re-draft after the quiet period.
+- **Staleness.** Each draft is tied to the PR's head commit. New commits mark it `stale`; M4 will
+  queue a re-draft after the quiet period.
 - **Untrusted input.** PR text can contain instructions aimed at the agent. Read-only tools and
   no posting rights limit what such text can do.
 

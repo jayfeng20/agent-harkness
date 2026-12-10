@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -15,6 +16,48 @@ pub struct Config {
     pub snooze_hours: i64,
     /// Comment authors whose activity never makes a task "new" again (bots are always ignored).
     pub ignore_authors: Vec<String>,
+    pub limits: Limits,
+    pub engine: Engine,
+    /// Existing clones to review in, by `owner/repo`. Others are cloned under the data folder.
+    pub clones: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Passed to `claude --max-budget-usd`. A placeholder until real runs are measured.
+    pub max_cost_per_run_usd: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_cost_per_run_usd: 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Engine {
+    /// The Claude Code binary.
+    pub command: String,
+    pub model: String,
+    /// Off: jobs run on Claude Code's own login and `ANTHROPIC_API_KEY` is removed from their
+    /// environment, so a key exported for other tools never gets billed by accident.
+    pub use_api_key: bool,
+    pub timeout_minutes: u64,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            command: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            use_api_key: false,
+            timeout_minutes: 30,
+        }
+    }
 }
 
 impl Default for Config {
@@ -25,6 +68,9 @@ impl Default for Config {
             title_max: 48,
             snooze_hours: 4,
             ignore_authors: vec![],
+            limits: Limits::default(),
+            engine: Engine::default(),
+            clones: BTreeMap::new(),
         }
     }
 }
@@ -44,7 +90,7 @@ impl Config {
     }
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 

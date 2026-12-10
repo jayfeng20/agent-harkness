@@ -1,0 +1,289 @@
+//! Sends checked draft comments as a *pending* review (visible only to you until you submit it
+//! on GitHub), and later reads back what you kept, edited or deleted before submitting.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use crate::db::{self, Finding, Item, Job, Task};
+use crate::github;
+use crate::util::{fmt_ts, now};
+
+/// New-side line numbers each file's patch touches or shows as context. GitHub only accepts
+/// review comments on these lines.
+pub fn patch_lines(patch: &str) -> HashSet<i64> {
+    let mut lines = HashSet::new();
+    let mut next: Option<i64> = None;
+    for l in patch.lines() {
+        if let Some(rest) = l.strip_prefix("@@ ") {
+            // "@@ -a,b +c,d @@": the new side starts at c.
+            next = rest
+                .split_whitespace()
+                .find_map(|p| p.strip_prefix('+'))
+                .and_then(|p| p.split(',').next())
+                .and_then(|n| n.parse().ok());
+            continue;
+        }
+        let Some(n) = next.as_mut() else { continue };
+        match l.chars().next() {
+            Some('-') => {}
+            Some('\\') => {}
+            _ => {
+                lines.insert(*n);
+                *n += 1;
+            }
+        }
+    }
+    lines
+}
+
+/// Lines GitHub will accept comments on, per file, for the PR as of `head`.
+fn commentable(task: &Task, head: &str) -> Result<HashMap<String, HashSet<i64>>> {
+    let compare = github::api(
+        &task.pr.host,
+        &[&format!(
+            "repos/{}/compare/{}...{}",
+            task.pr.repo, task.pr.base_ref, head
+        )],
+        None,
+    )?;
+    Ok(compare["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some((
+                f["filename"].as_str()?.to_string(),
+                patch_lines(f["patch"].as_str().unwrap_or("")),
+            ))
+        })
+        .collect())
+}
+
+/// Splits findings into inline comments and ones that must go in the review body.
+pub fn split<'a>(findings: &'a [Finding], ok: &HashMap<String, HashSet<i64>>) -> (Vec<&'a Finding>, Vec<&'a Finding>) {
+    findings
+        .iter()
+        .partition(|f| ok.get(&f.path).is_some_and(|lines| lines.contains(&f.line)))
+}
+
+fn outside_text(f: &Finding) -> String {
+    if f.path.is_empty() {
+        format!("- {}", f.body())
+    } else {
+        format!("- **{}:{}**: {}", f.path, f.line, f.body())
+    }
+}
+
+fn review_body(outside: &[&Finding]) -> String {
+    if outside.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = outside.iter().map(|f| outside_text(f)).collect();
+    format!("Comments on lines outside the diff:\n\n{}", lines.join("\n"))
+}
+
+/// What would be sent, for the confirmation prompt.
+pub fn pending(conn: &Connection, job: &Job) -> Result<Vec<Finding>> {
+    Ok(db::job_findings(conn, job.id)?
+        .into_iter()
+        .filter(|f| f.post && f.sent_at.is_none())
+        .collect())
+}
+
+/// Creates the pending review. Returns how many comments went in.
+pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
+    let mut findings = pending(conn, job)?;
+    if findings.is_empty() {
+        bail!("nothing is checked to send");
+    }
+    let ok = commentable(task, &job.head_sha)?;
+    let (inline, outside) = split(&findings, &ok);
+    let payload = json!({
+        "commit_id": job.head_sha,
+        "body": review_body(&outside),
+        "comments": inline.iter().map(|f| json!({"path": f.path, "line": f.line, "side": "RIGHT", "body": f.body()})).collect::<Vec<_>>(),
+    });
+    let endpoint = format!("repos/{}/pulls/{}/reviews", task.pr.repo, task.pr.number);
+    let review = github::api(&task.pr.host, &["-X", "POST", &endpoint], Some(&payload)).map_err(|e| {
+        if e.to_string().contains("one pending review") {
+            anyhow::anyhow!("you already have a pending review on this PR; submit or discard it on GitHub first")
+        } else {
+            e
+        }
+    })?;
+    let review_id = review["id"].as_i64().context("GitHub returned no review id")?;
+    let inline_ids: HashSet<i64> = inline.iter().map(|f| f.id).collect();
+
+    // Match the created comments back to findings, so their fate can be read back later.
+    let created = github::api(&task.pr.host, &[&format!("{endpoint}/{review_id}/comments")], None)?;
+    let mut created: Vec<&Value> = created.as_array().into_iter().flatten().collect();
+    let at = fmt_ts(now());
+    let tx = conn.unchecked_transaction()?;
+    for f in &mut findings {
+        f.sent_review_id = Some(review_id);
+        f.sent_at = Some(at.clone());
+        if inline_ids.contains(&f.id) {
+            f.sent_body = Some(f.body().to_string());
+            if let Some(pos) = created
+                .iter()
+                .position(|c| c["path"] == f.path.as_str() && c["body"] == f.body())
+            {
+                f.sent_comment_id = created.remove(pos)["id"].as_i64();
+            }
+        } else {
+            f.sent_body = Some(outside_text(f));
+        }
+        db::update_finding(&tx, f)?;
+    }
+    // Show `sent` right away instead of after the next sync.
+    let me = db::get_meta(&tx, &format!("login:{}", task.pr.host))?.unwrap_or_default();
+    db::upsert_item(
+        &tx,
+        task.id,
+        &Item {
+            gh_id: review["node_id"].as_str().unwrap_or_default().to_string(),
+            kind: "review".into(),
+            author: me,
+            at,
+            ref_id: Some(review_id),
+            extra: json!({ "state": "PENDING", "commit": job.head_sha }),
+            ..Item::default()
+        },
+    )?;
+    tx.commit()?;
+    Ok(findings.len())
+}
+
+/// A sent finding's fate once the review is submitted.
+pub fn outcome(f: &Finding, comments: &[(i64, String, String)], review_body: &str) -> &'static str {
+    let sent = f.sent_body.as_deref().unwrap_or("").trim();
+    if f.sent_comment_id.is_none() && !f.path.is_empty() && comments.iter().all(|c| c.1 != f.path) {
+        // It went in the review body.
+        return if review_body.contains(sent) { "kept" } else { "deleted" };
+    }
+    // GitHub keeps a pending comment's id when the review is submitted; path + text is the fallback.
+    let found = f
+        .sent_comment_id
+        .and_then(|id| comments.iter().find(|c| c.0 == id))
+        .or_else(|| comments.iter().find(|c| c.1 == f.path && c.2.trim() == sent));
+    match found {
+        Some(c) if c.2.trim() == sent => "kept",
+        Some(_) => "edited",
+        None if f.path.is_empty() && review_body.contains(sent) => "kept",
+        None => "deleted",
+    }
+}
+
+/// Records what happened to sent findings whose review has since been submitted or discarded.
+pub fn read_back(conn: &Connection, host: &str) -> Result<()> {
+    let mut by_review: HashMap<i64, Vec<Finding>> = HashMap::new();
+    for f in db::findings(conn)?.into_values().flatten() {
+        if let (Some(r), None) = (f.sent_review_id, &f.outcome) {
+            by_review.entry(r).or_default().push(f);
+        }
+    }
+    for (review_id, mut fs) in by_review {
+        let Some(task) = db::task(conn, fs[0].task_id)? else {
+            continue;
+        };
+        if task.pr.host != host {
+            continue;
+        }
+        let endpoint = format!("repos/{}/pulls/{}/reviews/{review_id}", task.pr.repo, task.pr.number);
+        let (review_body, comments) = match github::api(host, &[&endpoint], None) {
+            Err(e) if e.to_string().contains("404") => (None, vec![]),
+            Err(e) => return Err(e),
+            Ok(r) if r["state"] == "PENDING" => continue,
+            Ok(r) => {
+                let cs = github::api(host, &[&format!("{endpoint}/comments")], None)?;
+                let cs = cs
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        let s = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+                        (c["id"].as_i64().unwrap_or(0), s("path"), s("body"))
+                    })
+                    .collect();
+                (Some(r["body"].as_str().unwrap_or_default().to_string()), cs)
+            }
+        };
+        for f in &mut fs {
+            f.outcome = Some(match &review_body {
+                None => "discarded".into(),
+                Some(body) => outcome(f, &comments, body).into(),
+            });
+            db::update_finding(conn, f)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_lines_follow_the_new_side() {
+        let patch = "@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e\n@@ -10,2 +11,2 @@ fn x\n f\n+g\n\\ No newline at end of file";
+        let mut got: Vec<i64> = patch_lines(patch).into_iter().collect();
+        got.sort();
+        assert_eq!(got, [1, 2, 3, 4, 11, 12]);
+    }
+
+    fn finding(id: i64, path: &str, line: i64) -> Finding {
+        Finding {
+            id,
+            path: path.into(),
+            line,
+            comment: format!("c{id}"),
+            ..Finding::default()
+        }
+    }
+
+    #[test]
+    fn comments_outside_the_diff_go_in_the_body() {
+        let fs = [finding(1, "a.rs", 2), finding(2, "a.rs", 50), finding(3, "", 0)];
+        let ok = HashMap::from([("a.rs".to_string(), HashSet::from([1, 2, 3]))]);
+        let (inline, outside) = split(&fs, &ok);
+        assert_eq!(inline.iter().map(|f| f.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            review_body(&outside),
+            "Comments on lines outside the diff:\n\n- **a.rs:50**: c2\n- c3"
+        );
+    }
+
+    #[test]
+    fn outcomes() {
+        let sent = |id: Option<i64>, path: &str, body: &str| Finding {
+            sent_comment_id: id,
+            path: path.into(),
+            sent_body: Some(body.into()),
+            ..Finding::default()
+        };
+        let comments = vec![
+            (10, "a.rs".to_string(), "same".to_string()),
+            (11, "b.rs".to_string(), "changed!".to_string()),
+        ];
+        assert_eq!(outcome(&sent(Some(10), "a.rs", "same"), &comments, ""), "kept");
+        assert_eq!(outcome(&sent(Some(11), "b.rs", "orig"), &comments, ""), "edited");
+        assert_eq!(outcome(&sent(Some(12), "a.rs", "gone"), &comments, ""), "deleted");
+        assert_eq!(
+            outcome(&sent(None, "a.rs", "same"), &comments, ""),
+            "kept",
+            "falls back to path and text"
+        );
+        assert_eq!(
+            outcome(
+                &sent(None, "c.rs", "- **c.rs:9**: x"),
+                &comments,
+                "...\n- **c.rs:9**: x"
+            ),
+            "kept"
+        );
+        assert_eq!(outcome(&sent(None, "", "- general"), &comments, "nothing"), "deleted");
+    }
+}
