@@ -21,7 +21,7 @@ Universal rules for every review, whether a person or an agent does it. Repo rul
 - A concrete consequence: the input or sequence that breaks it, or the specific improvement and
   why it's better.
 - A severity: `critical` (data loss, security hole, crash in production), `bug`, `performance`
-  (measurable), `test`, `style`, `question`, or `praise`.
+  (measurable), `test`, `style` or `question`.
 - A label: `blocking` (must fix before merge) or `non-blocking` (the author may decline).
 - A confidence from 0 to 100. Below 60 goes under **Uncertain**, not the main list.
 

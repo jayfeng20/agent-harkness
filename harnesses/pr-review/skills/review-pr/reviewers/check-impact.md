@@ -1,7 +1,7 @@
 # Reviewer: check impact
 
 What else does this change touch, and is any of it proven safe? Most of this work happens outside
-the diff: search the repo.
+the diff: search the code as the PR leaves it (`git grep <pattern> <head>`).
 
 ## 1. Callers not updated
 

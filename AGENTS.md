@@ -6,7 +6,7 @@ without the user's explicit yes.
 ## Layout
 
 - `global-rules/AGENTS.md`: the owner's rules for every project. Linked to `~/.claude/CLAUDE.md`
-  and `~/.codex/AGENTS.md`.
+  and `~/.codex/AGENTS.md`. It's public: rules with private details go in `~/.claude/rules/`.
 - `harnesses/<name>/`: one harness per folder. Skills live in `skills/<skill>/SKILL.md` (Agent
   Skills format) and are linked to `~/.claude/skills/` and `~/.agents/skills/`.
 - `docs/design.md`: decisions, UX and milestones. Update it when a decision changes.
@@ -27,4 +27,5 @@ without the user's explicit yes.
 - Keep prompts short. Every line in a skill or rule file is read on every run; cut lines that
   don't change behavior.
 - GitHub access goes only through `gh`. Never handle tokens in code.
-- Before changing `install.sh`, run it with `--dry-run`.
+- After changing `install.sh`, run it with a throwaway home (`HOME=$(mktemp -d) ./install.sh`),
+  then with `--dry-run` before a real run.

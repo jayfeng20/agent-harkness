@@ -5,9 +5,10 @@ output is what they read first. This is not a bug hunt; other reviewers cover th
 
 ## How
 
-- For every non-trivial change, read the whole file as the PR leaves it (`git show $HEAD:<path>`),
-  not just the hunk. Find the callers of changed symbols. Read the repo rules and the README
-  nearest the change. Follow linked issues and PRs (`gh pr view`, `gh issue view`).
+- For every non-trivial change, read the whole file as the PR leaves it (`git show <head>:<path>`),
+  not just the hunk. Find the callers of changed symbols (`git grep <symbol> <head>`). Read the
+  repo rules and the README nearest the change. Follow linked issues and PRs (`gh pr view`,
+  `gh issue view`).
 - The PR description is the author's framing, not the truth. Where the code and the description
   disagree, say so plainly; that gap is often the most useful thing you'll find.
 

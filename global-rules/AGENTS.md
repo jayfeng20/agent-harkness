@@ -62,10 +62,10 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 
 ---
 ## When writing docstring in code
-Do not overexplain, keep docstring as concise as possible and only document not-so-obvious information that can be deduced from code.
+Do not overexplain, keep docstring as concise as possible and only document not-so-obvious information that cannot be deduced from code.
 
 
 ## When committing to a git branch
 
-- Do not write Co-Authored by Claude in the commit message and they commit strings should be concise. All commits should be made as if they are done by a user.
+- Do not write Co-Authored by Claude in the commit message, and keep commit messages concise. All commits should be made as if they are done by a user.
 - Write PR descriptions according to Google Engineering Practice which only describes 1. what change is made and 2. why the change is needed.

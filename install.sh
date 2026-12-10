@@ -6,8 +6,11 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP="$HOME/.local/state/agent-harkness/backup/$(date +%Y%m%d-%H%M%S)"
-DRY_RUN=0
-[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+case "$*" in
+  "") DRY_RUN=0 ;;
+  --dry-run) DRY_RUN=1 ;;
+  *) echo "Usage: ./install.sh [--dry-run]" >&2; exit 2 ;;
+esac
 
 run() {
   if ((DRY_RUN)); then echo "          would run: $*"; else "$@"; fi
@@ -51,5 +54,4 @@ else
   echo "== Codex: not found, skipped"
 fi
 
-((DRY_RUN)) && echo "Dry run: nothing changed."
-exit 0
+if ((DRY_RUN)); then echo "Dry run: nothing changed."; fi

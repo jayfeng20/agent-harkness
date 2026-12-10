@@ -15,7 +15,7 @@ user's explicit yes.
 
 | Piece | What it is | Status |
 |---|---|---|
-| `global-rules/AGENTS.md` | Personal rules for every project | done |
+| `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, later `/respond-to-review`, `/learn-rules` | `/review-pr` done |
 | `harkness` | One Rust binary: TUI, background watcher, CLI | planned (M2) |
 

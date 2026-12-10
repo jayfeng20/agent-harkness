@@ -4,14 +4,13 @@ Is the new code simple, idiomatic, and consistent with how *this* repo does thin
 belongs to `find-bugs`; put any bug you notice under **Handoff**.
 
 The bar: would a good reviewer on this team ask for the change, and would the author agree it's
-better rather than a matter of taste? If it's taste, drop it.
+better rather than a matter of taste?
 
 ## How
 
 1. Written rules first: repo rules and style docs. A violated written rule is a citable finding;
-   quote it. Whatever the formatter or linter covers is off limits.
-2. Then the unwritten rules: read 2–3 neighboring files that do similar work. If the codebase
-   consistently does what you were about to flag, drop it.
+   quote it.
+2. Then the unwritten rules: read 2–3 neighboring files that do similar work.
 
 ## Look for
 
