@@ -7,7 +7,7 @@
 //! - A pending review of yours on GitHub shows `sent` until you submit it there.
 
 use crate::config::Config;
-use crate::db::{Item, Task};
+use crate::db::{Item, Job, Task};
 use crate::util::{Ts, ago_phrase, ts};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,12 @@ impl Role {
 pub enum Status {
     New,
     ReReview,
+    Queued,
+    Drafting,
+    DraftReady,
+    /// The draft was made for an older head; the author pushed since.
+    Stale,
+    Failed,
     Sent,
     Reviewed,
     NewReplies(usize),
@@ -74,6 +80,11 @@ impl Status {
         match self {
             Status::New => "new".into(),
             Status::ReReview => "re-review".into(),
+            Status::Queued => "queued".into(),
+            Status::Drafting => "drafting".into(),
+            Status::DraftReady => "draft ready".into(),
+            Status::Stale => "stale".into(),
+            Status::Failed => "failed".into(),
             Status::Sent => "sent".into(),
             Status::Reviewed => "reviewed".into(),
             Status::NewReplies(n) => format!("new replies ({n})"),
@@ -131,11 +142,22 @@ pub struct Facts {
     pub seen_at: Option<Ts>,
     pub done_at: Option<Ts>,
     pub snooze_until: Option<Ts>,
+    pub head_sha: String,
+    /// The latest review job on this task.
+    pub job: Option<JobFacts>,
     pub now: Ts,
 }
 
+#[derive(Debug, Clone)]
+pub struct JobFacts {
+    /// queued | running | done | failed
+    pub status: String,
+    pub head_sha: String,
+    pub created_at: Option<Ts>,
+}
+
 impl Facts {
-    pub fn new(task: &Task, items: &[Item], me: &str, cfg: &Config, now: Ts) -> Facts {
+    pub fn new(task: &Task, items: &[Item], jobs: &[Job], me: &str, cfg: &Config, now: Ts) -> Facts {
         let role = Role::parse(&task.role);
         let at = |i: &Item| ts(&i.at);
         let pending = |i: &Item| i.extra_str("state") == Some("PENDING");
@@ -186,8 +208,22 @@ impl Facts {
             seen_at: task.seen_at.as_deref().and_then(ts),
             done_at: task.done_at.as_deref().and_then(ts),
             snooze_until: task.snooze_until.as_deref().and_then(ts),
+            head_sha: task.pr.head_sha.clone(),
+            job: jobs.iter().max_by_key(|j| j.id).map(|j| JobFacts {
+                status: j.status.clone(),
+                head_sha: j.head_sha.clone(),
+                created_at: ts(&j.created_at),
+            }),
             now,
         }
+    }
+
+    /// The latest job, unless a newer request or your own submitted review has superseded it.
+    fn current_job(&self) -> Option<&JobFacts> {
+        let since = self.request_at.max(self.my_review_at);
+        self.job
+            .as_ref()
+            .filter(|j| since.is_none_or(|s| j.created_at.is_some_and(|c| c >= s)))
     }
 
     fn others_after(&self, t: Option<Ts>) -> usize {
@@ -221,6 +257,11 @@ impl Facts {
         spoke.max(self.seen_at)
     }
 
+    /// You've reviewed, commented or looked at least once.
+    pub fn engaged(&self) -> bool {
+        self.unseen_since().is_some()
+    }
+
     pub fn unseen(&self) -> usize {
         self.others_after(self.unseen_since())
     }
@@ -245,12 +286,24 @@ pub fn status(f: &Facts) -> Status {
     if f.snooze_until.is_some_and(|s| s > f.now) {
         return Status::Snoozed;
     }
+    // What you started (a pending review, an agent run) comes before what others did, whatever
+    // your role: you can ask for a draft of any PR, your own included.
+    if f.my_pending {
+        return Status::Sent;
+    }
+    if let Some(j) = f.current_job() {
+        return match j.status.as_str() {
+            "queued" => Status::Queued,
+            "running" => Status::Drafting,
+            "failed" => Status::Failed,
+            _ if j.head_sha != f.head_sha => Status::Stale,
+            _ => Status::DraftReady,
+        };
+    }
     let unseen = f.unseen();
     match f.role {
         r if r.reviews() => {
-            if f.my_pending {
-                Status::Sent
-            } else if f.cycle_open() {
+            if f.cycle_open() {
                 if f.my_review_at.is_some() {
                     Status::ReReview
                 } else {
@@ -308,6 +361,11 @@ pub fn reason(f: &Facts, s: Status) -> String {
             when(f.my_review_at),
             when(f.request_at)
         ),
+        Status::Queued => "The agent will start on it shortly.".into(),
+        Status::Drafting => "The agent is reviewing it now.".into(),
+        Status::DraftReady => "The agent's draft is ready: check the comments, then S sends the checked ones.".into(),
+        Status::Stale => "New commits since the draft; a sends it to the agent again.".into(),
+        Status::Failed => "The agent run failed; the Log view says why. a tries again.".into(),
         Status::Sent => "Your pending review is on GitHub; submit it there to finish.".into(),
         Status::Reviewed => format!("You reviewed {}; nothing new from others since.", when(f.my_review_at)),
         Status::NewReplies(n) | Status::NewComments(n) => {
@@ -385,7 +443,7 @@ mod tests {
 
     fn run(task: &Task, items: &[Item]) -> Status {
         let cfg = Config::default();
-        status(&Facts::new(task, items, ME, &cfg, ts(&t("20T00:00")).unwrap()))
+        status(&Facts::new(task, items, &[], ME, &cfg, ts(&t("20T00:00")).unwrap()))
     }
 
     #[test]
@@ -539,6 +597,67 @@ mod tests {
             ..task("reviewer")
         };
         assert_eq!(run(&woke, &[]), Status::New);
+    }
+
+    fn with_job(task: &Task, items: &[Item], status: &str, head: &str, created: &str) -> Status {
+        let job = Job {
+            id: 1,
+            status: status.into(),
+            head_sha: head.into(),
+            created_at: t(created),
+            ..Job::default()
+        };
+        let cfg = Config::default();
+        crate::status::status(&Facts::new(task, items, &[job], ME, &cfg, ts(&t("20T00:00")).unwrap()))
+    }
+
+    #[test]
+    fn drafts_follow_the_job_and_the_head() {
+        let base = Task {
+            pr: Pr {
+                head_sha: "h1".into(),
+                ..task("reviewer").pr
+            },
+            ..task("reviewer")
+        };
+        let req = [requested("02T10:00")];
+        assert_eq!(with_job(&base, &req, "queued", "h1", "02T11:00"), Status::Queued);
+        assert_eq!(with_job(&base, &req, "running", "h1", "02T11:00"), Status::Drafting);
+        assert_eq!(with_job(&base, &req, "failed", "h1", "02T11:00"), Status::Failed);
+        assert_eq!(with_job(&base, &req, "done", "h1", "02T11:00"), Status::DraftReady);
+        assert_eq!(with_job(&base, &req, "done", "h0", "02T11:00"), Status::Stale);
+
+        // A draft from before the latest request belongs to the old cycle.
+        let again = [
+            requested("02T10:00"),
+            review(ME, "03T00:00", "COMMENTED"),
+            requested("04T00:00"),
+        ];
+        assert_eq!(with_job(&base, &again, "done", "h1", "02T11:00"), Status::ReReview);
+        assert_eq!(with_job(&base, &again, "done", "h1", "04T01:00"), Status::DraftReady);
+
+        // Asking for a draft on a PR you already reviewed shows it too.
+        let reviewed = [requested("02T10:00"), review(ME, "03T00:00", "COMMENTED")];
+        let done = Task {
+            requested: false,
+            ..base.clone()
+        };
+        assert_eq!(
+            with_job(&done, &reviewed, "running", "h1", "03T01:00"),
+            Status::Drafting
+        );
+        assert_eq!(with_job(&done, &reviewed, "done", "h1", "02T11:00"), Status::Reviewed);
+
+        // On your own PR too.
+        let mine = Task {
+            role: "author".into(),
+            ..base.clone()
+        };
+        assert_eq!(with_job(&mine, &[], "done", "h1", "02T11:00"), Status::DraftReady);
+
+        // Sending wins over the draft.
+        let sent = [requested("02T10:00"), review(ME, "02T12:00", "PENDING")];
+        assert_eq!(with_job(&base, &sent, "done", "h1", "02T11:00"), Status::Sent);
     }
 
     #[test]

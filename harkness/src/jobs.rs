@@ -1,0 +1,649 @@
+//! Runs the review skill headlessly with Claude Code and stores what it drafted.
+//!
+//! A job gets a checkout of the PR and tools that read, and nothing that posts. Sending is a
+//! separate step the user confirms (`send.rs`). The tool list is a guard, not a sandbox: it also
+//! leaves out commands whose options can run programs or write files (see `ALLOWED_TOOLS`).
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use crate::config::{self, Config};
+use crate::db::{self, Finding, Job, Task};
+use crate::github;
+use crate::util::{fmt_ts, now};
+
+/// What `/review-pr` must return; mirrors the sections of its `verify-findings.md`.
+pub const REVIEW_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "explanation": {"type": "string", "description": "The explain reviewer's report, in full, as Markdown"},
+    "verdict": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string", "enum": ["looks good", "minor comments", "needs changes", "needs discussion"]},
+        "why": {"type": "string"},
+        "confidence": {"type": "integer"}
+      },
+      "required": ["kind", "why", "confidence"]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {"type": "string", "enum": ["critical", "bug", "performance", "test", "style", "question"]},
+          "label": {"type": "string", "enum": ["blocking", "non-blocking"]},
+          "confidence": {"type": "integer"},
+          "path": {"type": "string", "description": "File path in the PR, or empty if not about one line"},
+          "line": {"type": "integer", "description": "Line in the PR's version of the file, or 0"},
+          "claim": {"type": "string"},
+          "detail": {"type": "string"},
+          "comment": {"type": "string", "description": "Ready to post to the author, with a Conventional Comments label"}
+        },
+        "required": ["severity", "label", "confidence", "path", "line", "claim", "detail", "comment"]
+      }
+    },
+    "check_yourself": {"type": "array", "items": {"type": "string"}},
+    "ask_author": {"type": "array", "items": {"type": "string"}},
+    "nits": {"type": "array", "items": {"type": "string"}},
+    "done_well": {"type": "array", "items": {"type": "string"}},
+    "filtered_out": {"type": "string"}
+  },
+  "required": ["explanation", "verdict", "findings", "check_yourself", "ask_author", "nits", "done_well", "filtered_out"]
+}"#;
+
+/// Tools that only read. Left out because their options can run programs, write or post:
+/// `git grep` (`-O<cmd>` runs a command, in spellings no pattern can list: `-nOsh`, `--open=`),
+/// `git fetch` (`--upload-pack`), `git remote` (`add`, `set-url`) and `gh api` (`-f` makes it a
+/// POST). Instead, harkness fetches the PR itself, checks its head out for Read, Grep and Glob,
+/// and writes the PR's comments to a file.
+const ALLOWED_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Agent",
+    "Bash(gh pr view *)",
+    "Bash(gh pr diff *)",
+    "Bash(gh pr checks *)",
+    "Bash(gh issue view *)",
+    "Bash(git diff *)",
+    "Bash(git show *)",
+    "Bash(git log *)",
+    "Bash(git rev-parse *)",
+    "Bash(git ls-files *)",
+    "Bash(git merge-base *)",
+    "Bash(git remote -v)",
+];
+
+/// `--output=<file>` makes `git diff`, `git log` and `git show` write anywhere.
+const DENIED_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Bash(git * --output*)",
+];
+
+pub fn job_dir(id: i64) -> PathBuf {
+    config::data_dir().join("jobs").join(id.to_string())
+}
+
+/// Queues a review of the PR's current head: a re-review if you've reviewed it before. Returns
+/// the job id and its kind.
+pub fn enqueue(conn: &Connection, task: &Task, reviewed_before: bool) -> Result<(i64, &'static str)> {
+    let kind = if reviewed_before { "re-review" } else { "review" };
+    Ok((
+        db::create_job(conn, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))?,
+        kind,
+    ))
+}
+
+/// Runs a queued job in its own process, so it outlives the TUI and the terminal it runs in.
+pub fn spawn(job_id: i64) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    Command::new(std::env::current_exe()?)
+        .args(["run-job", &job_id.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own process group, so closing the terminal (SIGHUP) doesn't kill it.
+        .process_group(0)
+        .spawn()
+        .context("starting the job")?;
+    Ok(())
+}
+
+/// Where to review `repo`: a clone named in `[clones]`, else one harkness keeps under the data
+/// folder. That one is a full clone: in a partial one (`--filter=blob:none`), history-wide commands
+/// like `git log -S` download file contents one at a time and take many minutes.
+pub fn clone_dir(cfg: &Config, host: &str, repo: &str) -> Result<PathBuf> {
+    if let Some(dir) = cfg.clones.get(repo) {
+        let dir = dir
+            .strip_prefix("~/")
+            .map(|d| config::home().join(d))
+            .unwrap_or_else(|| PathBuf::from(dir));
+        if !dir.join(".git").exists() {
+            bail!(
+                "[clones] says {repo} is at {}, but that isn't a git clone",
+                dir.display()
+            );
+        }
+        return Ok(dir);
+    }
+    let dir = config::data_dir().join("clones").join(host).join(repo);
+    if !dir.join(".git").exists() {
+        std::fs::create_dir_all(dir.parent().unwrap())?;
+        let out = Command::new("gh")
+            .args([
+                "repo",
+                "clone",
+                &format!("{host}/{repo}"),
+                &dir.to_string_lossy(),
+                "--",
+                "-q",
+            ])
+            .output()
+            .context("running gh repo clone")?;
+        if !out.status.success() {
+            bail!(
+                "gh repo clone {host}/{repo}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    Ok(dir)
+}
+
+/// Personal review rules for a repo, kept outside the public repo (see `/learn-rules`).
+pub fn rules_path(repo: &str) -> PathBuf {
+    config::config_dir().join("rules").join(format!("{repo}.md"))
+}
+
+/// What harkness prepared before the agent starts.
+struct Prepared {
+    clone: PathBuf,
+    /// `<remote>/<base branch>`, freshly fetched.
+    base: String,
+    /// The PR's head when the job started; the agent reviews exactly this commit.
+    head: String,
+    tree: Checkout,
+}
+
+fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: Option<&str>) -> String {
+    let mut notes = vec![
+        format!("local clone: {}", p.clone.display()),
+        format!(
+            "harkness already fetched the PR, so don't fetch: <base> is {} and <head> is {}",
+            p.base, p.head
+        ),
+        format!(
+            "a checkout of <head> is at {}: read and search the PR's code there with Read, Grep and Glob, \
+             since git grep isn't available",
+            p.tree.dir.display()
+        ),
+        format!(
+            "the PR's existing comments are in {}, so don't fetch them with gh api",
+            dir.join("comments.json").display()
+        ),
+    ];
+    let rules = rules_path(&task.pr.repo);
+    if rules.exists() {
+        notes.push(format!(
+            "apply my personal review rules for this repo too: {}",
+            rules.display()
+        ));
+    }
+    if let (Some(sha), "re-review") = (last_review_commit, job.kind.as_str()) {
+        notes.push(format!(
+            "this is a re-review: I last reviewed at commit {sha}, so focus on what changed since \
+             (git diff {sha}...{}) and on whether my earlier comments were addressed",
+            p.head
+        ));
+    }
+    format!("/review-pr {} ({})", task.pr.url, notes.join("; "))
+}
+
+/// Runs git in `dir` for harkness's own housekeeping.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        // The clone may be the user's own: their hooks and LFS downloads have no business here.
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .output()
+        .context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The remote in `clone` that points at `host/repo`, whether by HTTPS or SSH.
+fn remote_for(clone: &Path, host: &str, repo: &str) -> Result<String> {
+    let want = format!("{host}/{repo}").to_lowercase();
+    git(clone, &["remote", "-v"])?
+        .lines()
+        .find_map(|l| {
+            let mut parts = l.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            let url = url.trim_end_matches(".git").replace(':', "/").to_lowercase();
+            url.ends_with(&want).then(|| name.to_string())
+        })
+        .with_context(|| format!("no remote in {} points at {host}/{repo}", clone.display()))
+}
+
+/// A worktree of the PR's head, removed when dropped.
+struct Checkout {
+    clone: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = git(
+            &self.clone,
+            &["worktree", "remove", "--force", &self.dir.to_string_lossy()],
+        );
+    }
+}
+
+/// Fetches the PR as it is on GitHub now and checks its head out into the job folder.
+fn prepare(cfg: &Config, task: &Task, dir: &Path) -> Result<Prepared> {
+    let clone = clone_dir(cfg, &task.pr.host, &task.pr.repo)?;
+    // The queue can be a poll behind; review what's on GitHub now.
+    let (pr, _) = github::pr_by_number(&task.pr.host, &task.pr.repo, task.pr.number)?;
+    let remote = remote_for(&clone, &task.pr.host, &task.pr.repo)?;
+    let base = format!("{remote}/{}", pr.base_ref);
+    git(
+        &clone,
+        &[
+            "fetch",
+            "-q",
+            &remote,
+            &format!("+refs/heads/{}:refs/remotes/{base}", pr.base_ref),
+            &format!("pull/{}/head", pr.number),
+        ],
+    )?;
+    let tree = Checkout {
+        clone: clone.clone(),
+        dir: dir.join("tree"),
+    };
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            "-f",
+            &tree.dir.to_string_lossy(),
+            &pr.head_sha,
+        ],
+    )?;
+    Ok(Prepared {
+        clone,
+        base,
+        head: pr.head_sha,
+        tree,
+    })
+}
+
+/// The PR's comments, so the agent doesn't repeat them.
+fn write_comments(conn: &Connection, task: &Task, dir: &Path) -> Result<()> {
+    let items = db::items(conn)?.remove(&task.id).unwrap_or_default();
+    let comments: Vec<Value> = items
+        .iter()
+        .filter(|i| matches!(i.kind.as_str(), "comment" | "review_comment" | "review") && !i.body.trim().is_empty())
+        .map(|i| json!({ "author": i.author, "at": i.at, "path": i.path, "line": i.line, "body": i.body }))
+        .collect();
+    std::fs::write(dir.join("comments.json"), serde_json::to_string_pretty(&comments)?)?;
+    Ok(())
+}
+
+/// Runs a queued job to the end and records the result. Errors are stored on the job.
+pub fn run(conn: &Connection, cfg: &Config, job_id: i64) -> Result<()> {
+    let mut job = db::job(conn, job_id)?;
+    let result = run_inner(conn, cfg, &mut job);
+    if let Err(e) = &result {
+        job.status = "failed".into();
+        job.error = Some(format!("{e:#}"));
+        db::job_finished(conn, &job, &fmt_ts(now()))?;
+    }
+    result
+}
+
+fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
+    db::job_started(conn, job.id, std::process::id(), &fmt_ts(now()))?;
+    let task = db::task(conn, job.task_id)?.context("task is gone")?;
+    let dir = job_dir(job.id);
+    std::fs::create_dir_all(&dir)?;
+    let prepared = prepare(cfg, &task, &dir)?;
+    job.head_sha = prepared.head.clone();
+    db::job_checked_out(conn, job.id, &prepared.head, &prepared.clone.to_string_lossy())?;
+    write_comments(conn, &task, &dir)?;
+    let me = db::get_meta(conn, &format!("login:{}", task.pr.host))?.unwrap_or_default();
+    let last_review_commit = db::items(conn)?
+        .remove(&task.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.kind == "review" && i.author == me && i.extra_str("state") != Some("PENDING"))
+        .filter_map(|i| i.extra_str("commit").map(String::from))
+        .next_back();
+    let prompt = prompt(&task, job, &prepared, &dir, last_review_commit.as_deref());
+    std::fs::write(dir.join("prompt.txt"), &prompt)?;
+
+    let mut cmd = Command::new(&cfg.engine.command);
+    cmd.current_dir(&prepared.clone)
+        .args(["-p", &prompt, "--output-format", "stream-json", "--verbose"])
+        .args(["--json-schema", REVIEW_SCHEMA])
+        .args(["--max-budget-usd", &cfg.limits.max_cost_per_run_usd.to_string()])
+        .args(["--model", &cfg.engine.model])
+        .args(["--allowedTools", &ALLOWED_TOOLS.join(",")])
+        .args(["--disallowedTools", &DENIED_TOOLS.join(",")])
+        .arg("--add-dir")
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(File::create(dir.join("stream.jsonl"))?)
+        .stderr(File::create(dir.join("stderr.log"))?);
+    if !cfg.engine.use_api_key {
+        cmd.env_remove("ANTHROPIC_API_KEY");
+    }
+    let mut child = cmd.spawn().with_context(|| format!("running {}", cfg.engine.command))?;
+
+    // `claude -p` doesn't exit after answering while a command the agent started in the background
+    // still runs, and when that command ends it starts another turn, paying again for an answer it
+    // already gave. So once the answer is written, it gets a few seconds to exit on its own.
+    const GRACE: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(cfg.engine.timeout_minutes * 60);
+    let mut answered: Option<Instant> = None;
+    let stream = dir.join("stream.jsonl");
+    let ended = loop {
+        if let Some(s) = child.try_wait()? {
+            break format!("exited with {s}");
+        }
+        if Instant::now() > deadline {
+            kill_tree(child.id());
+            bail!("timed out after {} minutes", cfg.engine.timeout_minutes);
+        }
+        if answered.is_none() && has_result(&stream) {
+            answered = Some(Instant::now());
+        }
+        if answered.is_some_and(|t| t.elapsed() > GRACE) {
+            kill_tree(child.id());
+            let _ = child.wait();
+            break "stopped after answering".into();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    finish(conn, job).with_context(|| format!("{} {ended}", cfg.engine.command))
+}
+
+/// The agent has written its final answer. Only the end of the file is read: the stream can be
+/// megabytes, and the answer is its last line.
+fn has_result(stream: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(stream) else { return false };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(1 << 20)));
+    let mut tail = String::new();
+    let _ = f.read_to_string(&mut tail);
+    tail.contains(r#"{"type":"result""#)
+}
+
+/// Stops `pid` and every process it started, children first, so no background command outlives
+/// the job.
+fn kill_tree(pid: u32) {
+    for p in tree(pid).iter().rev() {
+        let _ = Command::new("kill").arg(p.to_string()).stderr(Stdio::null()).status();
+    }
+}
+
+/// `pid` and its descendants, parents before children.
+fn tree(pid: u32) -> Vec<u32> {
+    let ps = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output();
+    let pairs: Vec<(u32, u32)> = ps
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().map(|x| x.parse::<u32>());
+            Some((it.next()?.ok()?, it.next()?.ok()?))
+        })
+        .collect();
+    let mut tree = vec![pid];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        tree.extend(pairs.iter().filter(|(_, pp)| *pp == parent).map(|(p, _)| *p));
+        i += 1;
+    }
+    tree
+}
+
+fn alive(pid: i64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Records the result the agent left at the end of `stream.jsonl`. On error, `job` still carries
+/// the cost and session, if the agent got that far.
+fn finish(conn: &Connection, job: &mut Job) -> Result<()> {
+    let dir = job_dir(job.id);
+    let stream = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
+    let result = stream
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result");
+    let Some(result) = result else {
+        let err = std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default();
+        bail!("no result from the agent: {}", err.trim());
+    };
+    job.cost_usd = result["total_cost_usd"].as_f64();
+    job.session_id = result["session_id"].as_str().map(String::from);
+    let output = &result["structured_output"];
+    if result["is_error"] == true || !output.is_object() {
+        bail!(
+            "the agent stopped ({}): {}",
+            result["subtype"].as_str().unwrap_or("error"),
+            result["result"].as_str().unwrap_or("no output")
+        );
+    }
+    job.status = "done".into();
+    job.output = Some(output.clone());
+    let tx = conn.unchecked_transaction()?;
+    if !db::job_finished(&tx, job, &fmt_ts(now()))? {
+        return Ok(()); // Someone else recorded it first.
+    }
+    for (n, f) in output["findings"].as_array().into_iter().flatten().enumerate() {
+        db::insert_finding(&tx, &finding_from(f, job, n as i64 + 1))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn finding_from(f: &Value, job: &Job, n: i64) -> Finding {
+    let s = |k: &str| f[k].as_str().unwrap_or_default().to_string();
+    Finding {
+        job_id: job.id,
+        task_id: job.task_id,
+        n,
+        severity: s("severity"),
+        label: s("label"),
+        confidence: f["confidence"].as_i64().unwrap_or(0),
+        path: s("path"),
+        line: f["line"].as_i64().unwrap_or(0),
+        claim: s("claim"),
+        detail: s("detail"),
+        comment: s("comment"),
+        post: true,
+        ..Finding::default()
+    }
+}
+
+/// Ends jobs whose runner died (killed, or the machine restarted) so they don't stay "running"
+/// forever. The agent may have finished anyway, so its result is kept if there is one.
+pub fn reap_orphans(conn: &Connection, jobs: &[Job]) -> Result<()> {
+    for job in jobs.iter().filter(|j| j.status == "running") {
+        let alive = job.pid.is_some_and(alive);
+        if alive {
+            continue;
+        }
+        if let Some(clone) = &job.clone_dir {
+            drop(Checkout {
+                clone: clone.into(),
+                dir: job_dir(job.id).join("tree"),
+            });
+        }
+        let mut j = job.clone();
+        if let Err(e) = finish(conn, &mut j) {
+            j.status = "failed".into();
+            j.error = Some(format!("interrupted: {e:#}"));
+            db::job_finished(conn, &j, &fmt_ts(now()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The agent's steps, one line each, for the Log view.
+pub fn log_lines(job_id: i64) -> Vec<String> {
+    let dir = job_dir(job_id);
+    let mut out = vec![];
+    if let Ok(p) = std::fs::read_to_string(dir.join("prompt.txt")) {
+        out.push(format!("prompt: {p}"));
+    }
+    for v in std::fs::read_to_string(dir.join("stream.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    {
+        let sub = if v["parent_tool_use_id"].is_string() {
+            "  ↳ "
+        } else {
+            ""
+        };
+        match v["type"].as_str() {
+            Some("assistant") => {
+                for c in v["message"]["content"].as_array().into_iter().flatten() {
+                    if c["type"] == "tool_use" {
+                        let input = &c["input"];
+                        let what = input["command"]
+                            .as_str()
+                            .or(input["description"].as_str())
+                            .or(input["file_path"].as_str())
+                            .or(input["pattern"].as_str())
+                            .unwrap_or("");
+                        out.push(format!("{sub}{} {}", c["name"].as_str().unwrap_or("?"), what));
+                    }
+                }
+            }
+            Some("result") => out.push(format!(
+                "result: {} · ${:.2} · {} turns",
+                v["subtype"].as_str().unwrap_or("?"),
+                v["total_cost_usd"].as_f64().unwrap_or(0.0),
+                v["num_turns"].as_i64().unwrap_or(0)
+            )),
+            _ => {}
+        }
+        for d in v["permission_denials"].as_array().into_iter().flatten() {
+            out.push(format!(
+                "denied: {} {}",
+                d["tool_name"].as_str().unwrap_or("?"),
+                d["tool_input"]
+            ));
+        }
+    }
+    if let Ok(e) = std::fs::read_to_string(dir.join("stderr.log"))
+        && !e.trim().is_empty()
+    {
+        out.push(format!("stderr: {}", e.trim()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_is_valid_json() {
+        let v: Value = serde_json::from_str(REVIEW_SCHEMA).unwrap();
+        assert_eq!(v["required"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn re_review_prompt_scopes_the_diff() {
+        let task = Task {
+            pr: db::Pr {
+                url: "https://github.com/o/r/pull/1".into(),
+                repo: "o/r".into(),
+                ..db::Pr::default()
+            },
+            ..Task::default()
+        };
+        let job = Job {
+            kind: "re-review".into(),
+            ..Job::default()
+        };
+        let prepared = Prepared {
+            clone: "/c".into(),
+            base: "origin/main".into(),
+            head: "new".into(),
+            tree: Checkout {
+                clone: "/nonexistent".into(),
+                dir: "/j/tree".into(),
+            },
+        };
+        let p = prompt(&task, &job, &prepared, Path::new("/j"), Some("old"));
+        assert!(p.starts_with("/review-pr https://github.com/o/r/pull/1 (local clone: /c;"));
+        assert!(p.contains("<base> is origin/main and <head> is new"));
+        assert!(p.contains("git diff old...new"));
+        let first = Job {
+            kind: "review".into(),
+            ..job
+        };
+        assert!(!prompt(&task, &first, &prepared, Path::new("/j"), Some("old")).contains("re-review"));
+    }
+
+    #[test]
+    fn kill_tree_stops_background_children() {
+        let mut child = Command::new("sh").args(["-c", "sleep 60 & wait"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let procs = tree(child.id());
+        assert!(procs.len() >= 2, "sh and its background sleep: {procs:?}");
+        kill_tree(child.id());
+        child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(procs.iter().all(|p| !alive(*p as i64)));
+    }
+
+    #[test]
+    fn findings_from_output() {
+        let f = json!({"severity": "bug", "label": "blocking", "confidence": 80, "path": "a.rs", "line": 3,
+            "claim": "c", "detail": "d", "comment": "issue (blocking): x"});
+        let job = Job {
+            id: 7,
+            task_id: 2,
+            ..Job::default()
+        };
+        let got = finding_from(&f, &job, 1);
+        assert_eq!((got.job_id, got.task_id, got.line, got.post), (7, 2, 3, true));
+        assert_eq!(got.body(), "issue (blocking): x");
+    }
+}

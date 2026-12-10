@@ -17,7 +17,7 @@ user's explicit yes.
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, later `/respond-to-review`, `/learn-rules` | `/review-pr` done |
-| `harkness/` | One Rust binary: TUI, background watcher, CLI | read-only TUI done (M2) |
+| `harkness/` | One Rust binary: TUI, background watcher, CLI | TUI, drafts and sending done (M3) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
@@ -47,8 +47,10 @@ them whole. A header shows the account, the last sync and any sync error.
 
 - `space` expands a task in place: the whole title, why it has its status, and its latest items,
   with ● on anything new since you last looked.
-- `Enter` opens it full screen, k9s style: **overview**, **activity** (every comment in full),
-  **history** (requests, reviews, commits; later drafts and sends). Leaving marks it all seen.
+- `Enter` opens it full screen, k9s style: **overview**, **draft** (the agent's verdict and
+  numbered comments, each checked to send or skipped), **explanation** (what the PR does and why),
+  **activity** (every comment in full), **history** (requests, reviews, commits, agent runs) and
+  **log** (every agent run and what it did, step by step). Leaving marks it all seen.
 
 For a PR you review, a review request opens a cycle and your submitted review closes it. After
 that, only comments and replies from others count as new; new commits alone change nothing, and
@@ -58,10 +60,10 @@ only a new review request reopens the cycle (`re-review`). Bots never count.
 |---|---|---|
 | `new` | blue | Review requested; you haven't reviewed it |
 | `re-review` | light blue | You reviewed; your review was requested again |
-| `queued`, `drafting` | gray, yellow | Agent waiting or running (M3) |
-| `draft ready` | green | The agent's review is ready for you (M3) |
-| `stale` | orange | New commits since the draft (M3) |
-| `failed` | red | The agent run failed; the log says why (M3) |
+| `queued`, `drafting` | yellow | Agent waiting or running |
+| `draft ready` | green | The agent's review is ready for you |
+| `stale` | orange | New commits since the draft |
+| `failed` | red | The agent run failed; the log says why |
 | `sent` | cyan | Your pending review is on GitHub; submit it there |
 | `reviewed` | dim | You reviewed; nothing new from others since |
 | `new replies (n)` | magenta | You reviewed or commented; n comments or replies from others since |
@@ -78,15 +80,15 @@ only a new review request reopens the cycle (`re-review`). Bots never count.
 | `gg`/`G`, `u` | Top or bottom, undo |
 | `Tab`, `Shift-Tab` | Switch tabs |
 | `space`, `l`/`h` | Expand or collapse a task's items |
-| `Enter` | Open details; `1`-`3` or `Tab` switch sections, `Esc` goes back |
+| `Enter` | Open details; `1`-`6` or `Tab` switch sections, `Esc` goes back |
 | `w` | Show whole titles |
 | `o`, `yy` | Open in browser, copy link |
 | `x`, `s` | Done, snooze |
 | `R`, `/`, `?`, `q` | Sync now, filter, help, quit |
 | `:add <url>`, `:sync` | Add any PR to review, sync |
-| `space` (in a draft), `e`, `r` | Toggle a comment between post and skip, edit it in `$EDITOR`, give a rejection reason: **w**rong, **i**ntentional, **n**ot now, **t**aste (M3) |
-| `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt (M3) |
-| `a`, `c` | Run the agent now, continue in Claude (`claude --resume <session>`) (M3) |
+| `j`/`k`, `space`, `e`, `r` (in a draft) | Select a comment, check or uncheck it for sending, edit it in `$EDITOR`, skip it with a reason: **w**rong, **i**ntentional, **n**ot now, **t**aste |
+| `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt |
+| `a`, `c` | Run the agent now, continue its session in Claude Code (`claude --resume <session>`) |
 
 Any action that sends something off the machine asks for `y`/`n` first.
 
@@ -114,7 +116,7 @@ ci_failed_on_my_pr          = "summary"
 [limits]
 wait_for_quiet_minutes = 5
 max_parallel_jobs      = 2
-max_cost_per_run_usd   = 3      # placeholder until real runs are measured
+max_cost_per_run_usd   = 10
 max_cost_per_day_usd   = 20
 max_changed_lines      = 1500   # larger PRs run only on demand
 
@@ -124,21 +126,40 @@ repo = "org/huge-monorepo"
 author = "dependabot[bot]"
 
 [engine]
-command     = "claude"          # or "codex"
-model       = "claude-opus-5-5"
-use_api_key = false             # default: the agent's own login
+command         = "claude"      # Claude Code; a Codex engine may come later
+model           = "claude-opus-5-5"
+use_api_key     = false         # default: the agent's own login
+timeout_minutes = 30
+
+[clones]                        # optional: review in clones you already have
+"org/api" = "~/code/api"
 ```
 
-- **Engine.** Jobs run the same skills headlessly: `claude -p "/review-pr <url>"
-  --output-format json --json-schema <findings schema> --max-budget-usd <cap> --allowedTools
-  <read-only list>`. Jobs never get write or posting tools.
+- **Engine.** Jobs run the same skills headlessly, in a clone of the PR's repo (one you name in
+  `[clones]`, else a full clone `harkness` keeps under its data folder). Before the agent starts,
+  `harkness` fetches the PR, pins its current head and checks that commit out into the job folder.
+  Then it runs `claude -p "/review-pr <url> (notes)" --output-format stream-json --json-schema
+  <findings schema> --max-budget-usd <cap> --allowedTools <list>`. The notes give the clone, the
+  base and pinned head, the checkout, a file with the PR's comments, your personal rules for the
+  repo, and for a re-review the commit you last reviewed. Once the answer is written, the run gets
+  5 seconds to exit before it and anything it started are stopped: `claude -p` otherwise waits for
+  background commands and then starts another, paid turn.
+- **Sending.** `S` creates a *pending* review on the commit the agent read. Comments on lines
+  outside the diff, which GitHub rejects inline, go in the review body. Sync later reads the
+  submitted review back and records each comment as kept, edited or deleted. If you discard the
+  pending review instead, its comments become sendable again.
 - **Auth.** Jobs use the agent's own login by default. `harkness` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
   on whatever hosts it's logged into; if a host isn't, `harkness` asks you to run `gh auth login`.
-- **Staleness.** Each draft is tied to the PR's head commit and latest comment. New activity marks
-  it `stale` and queues a re-draft after the quiet period.
-- **Untrusted input.** PR text can contain instructions aimed at the agent. Read-only tools and
-  no posting rights limit what such text can do.
+- **Staleness.** Each draft is tied to the PR's head commit. New commits mark it `stale`; M4 will
+  queue a re-draft after the quiet period.
+- **Untrusted input.** PR text can contain instructions aimed at the agent. Jobs get tools that
+  read and nothing that posts. That's a guard, not a sandbox: an allowed command with the wrong
+  options can still run programs. So the list leaves out `git grep` (`-O<cmd>` runs a command, in
+  more spellings than a deny rule can catch), `git fetch` (`--upload-pack`), `git remote` (`add`)
+  and `gh api` (`-f` makes it a POST), and denies `--output`, which makes `git diff`, `log` and
+  `show` write files. The agent searches the checkout with Read, Grep and Glob instead. Running
+  jobs in Claude Code's sandbox would be the stronger fix.
 
 ## Review memory
 
@@ -161,12 +182,20 @@ decisions, personal rules, repo names) lives on the machine in `~/.local/share/a
 and `~/.config/agent-harkness/`. Anything a tool must write inside the repo goes under a
 gitignored path.
 
-## To check before relying on them (M3)
+## Measured
+
+- A review costs about $0.85 and 2 minutes for a 40-line PR, and $2.20 and 7.5 minutes for a
+  2,000-line one, on Opus with the agent's own login. `max_cost_per_run_usd` defaults to 10 so a
+  big review isn't cut off; a run that hits the cap is paid for and returns nothing.
+- `claude -p` reports the cost and the session ID in its result, which the header's daily total
+  and the `c` key use.
+
+## Still to check
 
 - Does GitHub keep a pending comment's ID when the review is submitted? That's how kept versus
-  deleted is detected. Fallback: match by file, line and text.
-- Does `claude -p --output-format json` report the cost and the session ID? The `$` column and the
-  `c` key need them.
+  edited versus deleted is detected; the fallback matches by file and text.
+- Does a pending review's body survive "Finish your review" on GitHub? Comments outside the diff
+  go there.
 
 ## Milestones
 

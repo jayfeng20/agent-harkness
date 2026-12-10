@@ -51,6 +51,44 @@ CREATE TABLE IF NOT EXISTS items (
     UNIQUE (task_id, gh_id)
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs (
+    id          INTEGER PRIMARY KEY,
+    task_id     INTEGER NOT NULL REFERENCES tasks(id),
+    kind        TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    head_sha    TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    started_at  TEXT,
+    finished_at TEXT,
+    pid         INTEGER,
+    cost_usd    REAL,
+    session_id  TEXT,
+    clone_dir   TEXT,
+    error       TEXT,
+    output      TEXT
+);
+CREATE TABLE IF NOT EXISTS findings (
+    id              INTEGER PRIMARY KEY,
+    job_id          INTEGER NOT NULL REFERENCES jobs(id),
+    task_id         INTEGER NOT NULL REFERENCES tasks(id),
+    n               INTEGER NOT NULL,
+    severity        TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    confidence      INTEGER NOT NULL,
+    path            TEXT NOT NULL,
+    line            INTEGER NOT NULL,
+    claim           TEXT NOT NULL,
+    detail          TEXT NOT NULL,
+    comment         TEXT NOT NULL,
+    post            INTEGER NOT NULL,
+    edited          TEXT,
+    reason          TEXT,
+    sent_review_id  INTEGER,
+    sent_comment_id INTEGER,
+    sent_body       TEXT,
+    sent_at         TEXT,
+    outcome         TEXT
+);
 ";
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -175,7 +213,6 @@ pub fn tasks(conn: &Connection) -> Result<Vec<Task>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-#[cfg(test)]
 pub fn task(conn: &Connection, id: i64) -> Result<Option<Task>> {
     let sql = format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1");
     Ok(conn.query_row(&sql, [id], task_from_row).optional()?)
@@ -342,6 +379,240 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// One agent run on a task.
+#[derive(Debug, Clone, Default)]
+pub struct Job {
+    pub id: i64,
+    pub task_id: i64,
+    /// review | re-review
+    pub kind: String,
+    /// queued | running | done | failed
+    pub status: String,
+    /// The PR head the agent read; a draft is stale once the PR moves past it.
+    pub head_sha: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub pid: Option<i64>,
+    pub cost_usd: Option<f64>,
+    pub session_id: Option<String>,
+    pub clone_dir: Option<String>,
+    pub error: Option<String>,
+    /// The agent's structured output (see `jobs::REVIEW_SCHEMA`).
+    pub output: Option<serde_json::Value>,
+}
+
+const JOB_COLS: &str = "id, task_id, kind, status, head_sha, created_at, started_at, finished_at, pid,
+    cost_usd, session_id, clone_dir, error, output";
+
+fn job_from_row(r: &rusqlite::Row) -> rusqlite::Result<Job> {
+    let output: Option<String> = r.get(13)?;
+    Ok(Job {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        kind: r.get(2)?,
+        status: r.get(3)?,
+        head_sha: r.get(4)?,
+        created_at: r.get(5)?,
+        started_at: r.get(6)?,
+        finished_at: r.get(7)?,
+        pid: r.get(8)?,
+        cost_usd: r.get(9)?,
+        session_id: r.get(10)?,
+        clone_dir: r.get(11)?,
+        error: r.get(12)?,
+        output: output.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
+pub fn create_job(conn: &Connection, task_id: i64, kind: &str, head_sha: &str, now: &str) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO jobs (task_id, kind, status, head_sha, created_at) VALUES (?1, ?2, 'queued', ?3, ?4)",
+        params![task_id, kind, head_sha, now],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn job(conn: &Connection, id: i64) -> Result<Job> {
+    Ok(conn.query_row(
+        &format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"),
+        [id],
+        job_from_row,
+    )?)
+}
+
+/// Every job, oldest first, grouped by task.
+pub fn jobs(conn: &Connection) -> Result<HashMap<i64, Vec<Job>>> {
+    let mut stmt = conn.prepare(&format!("SELECT {JOB_COLS} FROM jobs ORDER BY id"))?;
+    let mut out: HashMap<i64, Vec<Job>> = HashMap::new();
+    for job in stmt.query_map([], job_from_row)? {
+        let job = job?;
+        out.entry(job.task_id).or_default().push(job);
+    }
+    Ok(out)
+}
+
+/// `pid` is the process that will record the result, so a dead pid means nobody will.
+pub fn job_started(conn: &Connection, id: i64, pid: u32, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE jobs SET status = 'running', pid = ?2, started_at = ?3 WHERE id = ?1",
+        params![id, pid, now],
+    )?;
+    Ok(())
+}
+
+/// The commit the agent reviews (the PR's head when the job started) and where.
+pub fn job_checked_out(conn: &Connection, id: i64, head_sha: &str, clone_dir: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE jobs SET head_sha = ?2, clone_dir = ?3 WHERE id = ?1",
+        params![id, head_sha, clone_dir],
+    )?;
+    Ok(())
+}
+
+/// Records how a job ended, unless it has already ended. Returns false if it had.
+pub fn job_finished(conn: &Connection, job: &Job, now: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE jobs SET status = ?2, cost_usd = ?3, session_id = ?4, error = ?5, output = ?6, finished_at = ?7
+         WHERE id = ?1 AND status IN ('queued', 'running')",
+        params![
+            job.id,
+            job.status,
+            job.cost_usd,
+            job.session_id,
+            job.error,
+            job.output.as_ref().map(|o| o.to_string()),
+            now
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+/// One comment the agent drafted, and everything that happened to it since.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Finding {
+    pub id: i64,
+    pub job_id: i64,
+    pub task_id: i64,
+    pub n: i64,
+    pub severity: String,
+    pub label: String,
+    pub confidence: i64,
+    /// Empty when the finding isn't about one line.
+    pub path: String,
+    pub line: i64,
+    pub claim: String,
+    pub detail: String,
+    pub comment: String,
+    /// Checked to be sent.
+    pub post: bool,
+    pub edited: Option<String>,
+    /// wrong | intentional | not now | taste
+    pub reason: Option<String>,
+    pub sent_review_id: Option<i64>,
+    pub sent_comment_id: Option<i64>,
+    pub sent_body: Option<String>,
+    pub sent_at: Option<String>,
+    /// What you did with it on GitHub before submitting: kept | edited | deleted
+    pub outcome: Option<String>,
+}
+
+impl Finding {
+    /// The text that gets posted: your edit if you made one.
+    pub fn body(&self) -> &str {
+        self.edited.as_deref().unwrap_or(&self.comment)
+    }
+}
+
+const FINDING_COLS: &str = "id, job_id, task_id, n, severity, label, confidence, path, line, claim, detail,
+    comment, post, edited, reason, sent_review_id, sent_comment_id, sent_body, sent_at, outcome";
+
+fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
+    Ok(Finding {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        task_id: r.get(2)?,
+        n: r.get(3)?,
+        severity: r.get(4)?,
+        label: r.get(5)?,
+        confidence: r.get(6)?,
+        path: r.get(7)?,
+        line: r.get(8)?,
+        claim: r.get(9)?,
+        detail: r.get(10)?,
+        comment: r.get(11)?,
+        post: r.get(12)?,
+        edited: r.get(13)?,
+        reason: r.get(14)?,
+        sent_review_id: r.get(15)?,
+        sent_comment_id: r.get(16)?,
+        sent_body: r.get(17)?,
+        sent_at: r.get(18)?,
+        outcome: r.get(19)?,
+    })
+}
+
+pub fn insert_finding(conn: &Connection, f: &Finding) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO findings (job_id, task_id, n, severity, label, confidence, path, line, claim, detail,
+            comment, post) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            f.job_id,
+            f.task_id,
+            f.n,
+            f.severity,
+            f.label,
+            f.confidence,
+            f.path,
+            f.line,
+            f.claim,
+            f.detail,
+            f.comment,
+            f.post
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Every finding, in order, grouped by job.
+pub fn findings(conn: &Connection) -> Result<HashMap<i64, Vec<Finding>>> {
+    let mut stmt = conn.prepare(&format!("SELECT {FINDING_COLS} FROM findings ORDER BY job_id, n"))?;
+    let mut out: HashMap<i64, Vec<Finding>> = HashMap::new();
+    for f in stmt.query_map([], finding_from_row)? {
+        let f = f?;
+        out.entry(f.job_id).or_default().push(f);
+    }
+    Ok(out)
+}
+
+pub fn job_findings(conn: &Connection, job_id: i64) -> Result<Vec<Finding>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {FINDING_COLS} FROM findings WHERE job_id = ?1 ORDER BY n"
+    ))?;
+    let rows = stmt.query_map([job_id], finding_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Saves the user-editable and GitHub-facing fields of a finding.
+pub fn update_finding(conn: &Connection, f: &Finding) -> Result<()> {
+    conn.execute(
+        "UPDATE findings SET post = ?2, edited = ?3, reason = ?4, sent_review_id = ?5, sent_comment_id = ?6,
+            sent_body = ?7, sent_at = ?8, outcome = ?9 WHERE id = ?1",
+        params![
+            f.id,
+            f.post,
+            f.edited,
+            f.reason,
+            f.sent_review_id,
+            f.sent_comment_id,
+            f.sent_body,
+            f.sent_at,
+            f.outcome
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub fn memory() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
@@ -361,6 +632,46 @@ mod tests {
             title: "t".into(),
             ..Pr::default()
         }
+    }
+
+    #[test]
+    fn jobs_and_findings_round_trip() {
+        let conn = memory();
+        let task = upsert_task(&conn, &pr(1), "reviewer", true, "t0").unwrap();
+        let id = create_job(&conn, task, "review", "sha1", "t1").unwrap();
+        job_started(&conn, id, 42, "t2").unwrap();
+        job_checked_out(&conn, id, "sha2", "/c").unwrap();
+        let mut job = job(&conn, id).unwrap();
+        assert_eq!(
+            (job.status.as_str(), job.pid, job.head_sha.as_str()),
+            ("running", Some(42), "sha2")
+        );
+
+        job.status = "done".into();
+        job.cost_usd = Some(1.5);
+        job.output = Some(serde_json::json!({"verdict": {"kind": "looks good"}}));
+        assert!(job_finished(&conn, &job, "t3").unwrap());
+        assert!(!job_finished(&conn, &job, "t4").unwrap(), "a job ends once");
+        let f = Finding {
+            job_id: id,
+            task_id: task,
+            n: 1,
+            path: "a.rs".into(),
+            comment: "c".into(),
+            post: true,
+            ..Finding::default()
+        };
+        let fid = insert_finding(&conn, &f).unwrap();
+        let mut got = job_findings(&conn, id).unwrap().remove(0);
+        assert_eq!(got, Finding { id: fid, ..f });
+
+        got.edited = Some("mine".into());
+        got.sent_comment_id = Some(9);
+        update_finding(&conn, &got).unwrap();
+        assert_eq!(findings(&conn).unwrap()[&id], [got.clone()]);
+        assert_eq!(got.body(), "mine");
+        let all = jobs(&conn).unwrap();
+        assert_eq!(all[&task][0].output.as_ref().unwrap()["verdict"]["kind"], "looks good");
     }
 
     #[test]

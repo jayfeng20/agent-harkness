@@ -5,7 +5,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 
 use super::{App, Mode, Section};
-use crate::db::{Item, Task};
+use crate::db::{Finding, Item, Task};
+use crate::jobs;
 use crate::queue::Row;
 use crate::status::{self, Status, Tab};
 use crate::util::{ago, ago_phrase, first_line, fit, truncate, ts};
@@ -29,8 +30,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         draw_list(f, app);
     }
-    if app.mode == Mode::Help {
-        draw_help(f, app.detail.is_some());
+    match app.mode {
+        Mode::Help => draw_help(f, app.detail.is_some()),
+        Mode::Confirm => draw_confirm(f, app),
+        _ => {}
     }
 }
 
@@ -40,6 +43,10 @@ pub fn status_style(s: Status) -> Style {
         Status::New => s0.fg(Color::Blue).bold(),
         Status::ReReview => s0.fg(Color::LightBlue).bold(),
         Status::Sent => s0.fg(Color::Cyan),
+        Status::Queued | Status::Drafting => s0.fg(Color::Yellow),
+        Status::DraftReady => s0.fg(Color::Green).bold(),
+        Status::Stale => s0.fg(ORANGE),
+        Status::Failed => s0.fg(Color::Red).bold(),
         Status::NewReplies(_) | Status::NewComments(_) => s0.fg(Color::Magenta).bold(),
         Status::CiFailed | Status::ChangesRequested => s0.fg(Color::Red),
         Status::Approved => s0.fg(Color::Green),
@@ -192,6 +199,9 @@ fn header_line(app: &App) -> Line<'static> {
     } else {
         spans.push(Span::styled("not synced yet", DIM));
     }
+    if app.spent_today > 0.0 {
+        spans.push(Span::styled(format!("  agent ${:.2} today", app.spent_today), DIM));
+    }
     if let Some(e) = &info.error {
         spans.push(Span::styled(
             format!("  {}", truncate(e, 100)),
@@ -256,7 +266,7 @@ fn row_line(app: &App, n: usize, row: &Row, tw: usize) -> Line<'static> {
     let open = app.expanded.contains(&t.id);
     let fresh = matches!(
         row.status,
-        Status::New | Status::ReReview | Status::NewReplies(_) | Status::NewComments(_)
+        Status::New | Status::ReReview | Status::DraftReady | Status::NewReplies(_) | Status::NewComments(_)
     );
     let title_style = if fresh {
         Style::new().add_modifier(Modifier::BOLD)
@@ -309,6 +319,12 @@ fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'stati
             DIM.add_modifier(Modifier::ITALIC),
         ),
     ]));
+    if let Some(line) = draft_summary(row, app) {
+        lines.push(Line::from(vec![
+            Span::raw(indent.clone()),
+            Span::styled(line, Style::new().fg(Color::Green)),
+        ]));
+    }
     let items: Vec<&Item> = row.items.iter().collect();
     let skip = items.len().saturating_sub(SHOWN);
     if skip > 0 {
@@ -338,6 +354,38 @@ fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'stati
     lines
 }
 
+/// "Draft: needs changes · 3 comments, 2 checked · $1.20 · 5m ago", or the latest run's state.
+fn draft_summary(row: &Row, app: &App) -> Option<String> {
+    let job = row.latest_job()?;
+    let when = |s: Option<&str>| s.and_then(ts).map(|t| ago_phrase(t, app.now)).unwrap_or_default();
+    Some(match job.status.as_str() {
+        "queued" => "Agent: queued".into(),
+        "running" => format!("Agent: drafting since {}", when(job.started_at.as_deref())),
+        "failed" => format!(
+            "Agent: failed {}: {}",
+            when(job.finished_at.as_deref()),
+            first_line(job.error.as_deref().unwrap_or(""))
+        ),
+        _ => {
+            let out = job.output.clone().unwrap_or_default();
+            let checked = row.findings.iter().filter(|f| f.post).count();
+            let sent = row.findings.iter().filter(|f| f.sent_at.is_some()).count();
+            let sent = if sent > 0 {
+                format!(", {sent} sent")
+            } else {
+                String::new()
+            };
+            format!(
+                "Draft: {} · {} comments, {checked} checked{sent} · ${:.2} · {}",
+                out["verdict"]["kind"].as_str().unwrap_or("?"),
+                row.findings.len(),
+                job.cost_usd.unwrap_or(0.0),
+                when(job.finished_at.as_deref())
+            )
+        }
+    })
+}
+
 fn key_hints(pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = vec![];
     for (k, label) in pairs {
@@ -359,11 +407,14 @@ fn footer_line(app: &App) -> Line<'static> {
             Span::raw(app.input.clone()),
             Span::raw("▏"),
         ]),
+        Mode::Reason => reason_prompt(),
         _ => match &app.message {
             Some(m) => Line::styled(m.clone(), Style::new().fg(Color::Yellow)),
             None => key_hints(&[
                 ("␣", "expand"),
                 ("⏎", "details"),
+                ("a", "agent"),
+                ("S", "send"),
                 ("J/K", "move"),
                 ("dd p", "cut/paste"),
                 ("x", "done"),
@@ -379,15 +430,26 @@ fn footer_line(app: &App) -> Line<'static> {
     }
 }
 
+fn reason_prompt() -> Line<'static> {
+    let mut l = key_hints(&[("w", "wrong"), ("i", "intentional"), ("n", "not now"), ("t", "taste")]);
+    l.spans
+        .insert(0, Span::styled("Why skip it? ", Style::new().fg(Color::Yellow)));
+    l
+}
+
 fn draw_detail(f: &mut Frame, app: &mut App) {
     let Some(row) = app.detail_row() else {
         app.detail = None;
         return draw_list(f, app);
     };
-    let section = app.detail.as_ref().map(|d| d.section).unwrap_or(Section::Overview);
+    let (section, finding) = app
+        .detail
+        .as_ref()
+        .map(|d| (d.section, d.finding))
+        .unwrap_or((Section::Overview, 0));
     let [head, body, crumbs] =
         Layout::vertical([Constraint::Length(5), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
-    let [info, hints] = Layout::horizontal([Constraint::Min(30), Constraint::Length(58)]).areas(head);
+    let [info, hints] = Layout::horizontal([Constraint::Min(30), Constraint::Length(62)]).areas(head);
 
     let t = &row.task;
     let label = |k: &str, v: String, style: Style| {
@@ -409,16 +471,26 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     ];
     f.render_widget(Paragraph::new(info_lines), info);
     let hint_rows = vec![
-        key_hints(&[("<esc>", "back"), ("<1>", "overview"), ("<o>", "open")]),
-        key_hints(&[("<j/k>", "scroll"), ("<2>", "activity"), ("<yy>", "copy link")]),
-        key_hints(&[("<tab>", "next"), ("<3>", "history"), ("<?>", "help")]),
+        key_hints(&[
+            ("<esc>", "back"),
+            ("<1>", "overview"),
+            ("<4>", "activity"),
+            ("<o>", "open"),
+        ]),
+        key_hints(&[("<a>", "agent"), ("<2>", "draft"), ("<5>", "history"), ("<yy>", "copy")]),
+        key_hints(&[("<S>", "send"), ("<3>", "explain"), ("<6>", "log"), ("<c>", "continue")]),
+        key_hints(&[("<tab>", "next section"), ("<j/k>", "scroll"), ("<?>", "help")]),
     ];
     f.render_widget(Paragraph::new(hint_rows), hints);
 
-    let (text, count) = match section {
-        Section::Overview => (overview(row, app), None),
-        Section::Activity => activity(row, app),
-        Section::History => history(row, app),
+    let width = body.width.saturating_sub(2) as usize;
+    let (text, count, at) = match section {
+        Section::Overview => (overview(row, app), None, None),
+        Section::Draft => draft(row, app, finding, width),
+        Section::Explanation => explanation(row, width),
+        Section::Activity => with_none(activity(row, app)),
+        Section::History => with_none(history(row, app)),
+        Section::Log => log(row, width),
     };
     let mut title = vec![Span::styled(
         format!(" {}", section.title()),
@@ -429,8 +501,22 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     }
     title.push(Span::raw(" "));
     let max_scroll = text.lines.len().saturating_sub(1) as u16;
-    let crumb = crumbs_line(app.tab, t, section);
+    let crumb = crumbs_line(app, t, section);
     let d = app.detail.as_mut().unwrap();
+    if let Some((start, end)) = at.filter(|_| d.reveal) {
+        // Scroll only as far as needed to show the selected comment, so the verdict above the
+        // first one stays visible.
+        let height = body.height.saturating_sub(2) as usize;
+        let scroll = d.scroll as usize;
+        if finding == 0 {
+            d.scroll = 0;
+        } else if start < scroll {
+            d.scroll = start as u16;
+        } else if end > scroll + height {
+            d.scroll = end.saturating_sub(height).min(start) as u16;
+        }
+        d.reveal = false;
+    }
     d.scroll = d.scroll.min(max_scroll);
     let para = Paragraph::new(text)
         .block(
@@ -444,15 +530,279 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     f.render_widget(crumb, crumbs);
 }
 
-fn crumbs_line(tab: Tab, t: &Task, section: Section) -> Line<'static> {
+fn with_none((text, count): (Text<'static>, Option<usize>)) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+    (text, count, None)
+}
+
+fn crumbs_line(app: &App, t: &Task, section: Section) -> Line<'static> {
     let tag = |s: String, bg: Color| Span::styled(format!(" {s} "), Style::new().fg(Color::Black).bg(bg));
-    Line::from(vec![
-        tag(tab.title().to_lowercase(), Color::Cyan),
+    let mut l = Line::from(vec![
+        tag(app.tab.title().to_lowercase(), Color::Cyan),
         Span::raw(" "),
         tag(t.key(), Color::Cyan),
         Span::raw(" "),
         tag(section.title().to_lowercase(), ORANGE),
-    ])
+        Span::raw("  "),
+    ]);
+    if app.mode == Mode::Reason {
+        l.spans.extend(reason_prompt().spans);
+    } else if let Some(m) = &app.message {
+        l.spans.push(Span::styled(m.clone(), Style::new().fg(Color::Yellow)));
+    } else if section == Section::Draft {
+        l.spans.extend(
+            key_hints(&[
+                ("j/k", "select"),
+                ("␣", "check"),
+                ("e", "edit"),
+                ("r", "skip with reason"),
+                ("S", "send"),
+            ])
+            .spans,
+        );
+    }
+    l
+}
+
+/// Wraps each line on its own, so code and lists keep their shape.
+fn wrap_lines(s: &str, width: usize) -> Vec<String> {
+    s.lines()
+        .flat_map(|l| {
+            if l.chars().count() <= width {
+                vec![l.to_string()]
+            } else {
+                wrap(l, width)
+            }
+        })
+        .collect()
+}
+
+/// The agent's draft. Returns the text, the comment count, and the line where the selected
+/// comment starts.
+fn draft(
+    row: &Row,
+    app: &App,
+    selected: usize,
+    width: usize,
+) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+    let mut lines: Vec<Line> = vec![];
+    let Some(job) = row.draft_job() else {
+        let msg = match row.latest_job() {
+            Some(j) if j.status == "failed" => {
+                format!(
+                    "The agent run failed: {}\n\na tries again; the Log (6) shows what it did.",
+                    j.error.as_deref().unwrap_or("?")
+                )
+            }
+            Some(_) => "The agent is working on it.".into(),
+            None => "No draft yet. a asks the agent for one.".into(),
+        };
+        for l in msg.lines() {
+            lines.push(Line::styled(l.to_string(), DIM));
+        }
+        return (Text::from(lines), None, None);
+    };
+    let out = job.output.clone().unwrap_or_default();
+    let v = &out["verdict"];
+    let when = job
+        .finished_at
+        .as_deref()
+        .and_then(ts)
+        .map(|t| ago_phrase(t, app.now))
+        .unwrap_or_default();
+    // Every line here is wrapped to `width` up front, so line numbers match what's drawn and the
+    // selected comment can be scrolled into view.
+    lines.push(Line::from(vec![
+        Span::styled(
+            v["kind"].as_str().unwrap_or("?").to_string(),
+            Style::new().bold().fg(Color::Green),
+        ),
+        Span::styled(format!(" ({}% sure)", v["confidence"].as_i64().unwrap_or(0)), DIM),
+    ]));
+    for l in wrap_lines(v["why"].as_str().unwrap_or(""), width) {
+        lines.push(Line::raw(l));
+    }
+    let sha = &job.head_sha[..7.min(job.head_sha.len())];
+    lines.push(Line::styled(
+        format!("{} at {sha} · ${:.2} · {when}", job.kind, job.cost_usd.unwrap_or(0.0)),
+        DIM,
+    ));
+    if job.head_sha != row.task.pr.head_sha {
+        let warn = "New commits since this draft. a drafts again; sending still pins comments to the reviewed commit.";
+        for l in wrap_lines(warn, width) {
+            lines.push(Line::styled(l, Style::new().fg(ORANGE)));
+        }
+    }
+    if row.latest_job().is_some_and(|j| j.id != job.id && j.status != "done") {
+        lines.push(Line::styled(
+            "A newer run is in progress or failed; this is the last finished draft.",
+            DIM,
+        ));
+    }
+    lines.push(Line::raw(""));
+
+    let mut at = None;
+    for (n, f) in row.findings.iter().enumerate() {
+        let start = lines.len();
+        lines.extend(finding_lines(f, n == selected, width, app));
+        if n == selected {
+            at = Some((start, lines.len()));
+        }
+        lines.push(Line::raw(""));
+    }
+    if row.findings.is_empty() {
+        lines.push(Line::styled("No findings worth a comment.", DIM));
+        lines.push(Line::raw(""));
+    }
+    for (title, key) in [
+        ("Check yourself", "check_yourself"),
+        ("Ask the author", "ask_author"),
+        ("Nits", "nits"),
+        ("Done well", "done_well"),
+    ] {
+        let list = out[key].as_array().cloned().unwrap_or_default();
+        if list.is_empty() {
+            continue;
+        }
+        lines.push(Line::styled(title.to_string(), Style::new().fg(Color::Yellow).bold()));
+        for x in list {
+            for (i, l) in wrap_lines(x.as_str().unwrap_or(""), width.saturating_sub(4))
+                .into_iter()
+                .enumerate()
+            {
+                lines.push(Line::raw(format!("{}{l}", if i == 0 { "  - " } else { "    " })));
+            }
+        }
+        lines.push(Line::raw(""));
+    }
+    if let Some(s) = out["filtered_out"].as_str().filter(|s| !s.trim().is_empty()) {
+        lines.push(Line::styled("Filtered out", Style::new().fg(Color::Yellow).bold()));
+        for l in wrap_lines(s, width.saturating_sub(2)) {
+            lines.push(Line::styled(format!("  {l}"), DIM));
+        }
+    }
+    (Text::from(lines), Some(row.findings.len()), at)
+}
+
+fn finding_lines(f: &Finding, selected: bool, width: usize, app: &App) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    let check = if f.sent_at.is_some() {
+        "[sent]"
+    } else if f.post {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    let place = if f.path.is_empty() {
+        "general".to_string()
+    } else {
+        format!("{}:{}", f.path, f.line)
+    };
+    let sev = match f.severity.as_str() {
+        "critical" | "bug" => Style::new().fg(Color::Red),
+        "question" => Style::new().fg(Color::Magenta),
+        _ => Style::new().fg(Color::Yellow),
+    };
+    let base = if selected {
+        Style::new().bg(Color::Indexed(236))
+    } else {
+        Style::new()
+    };
+    lines.push(
+        Line::from(vec![
+            Span::styled(if selected { "▶ " } else { "  " }, Style::new().fg(Color::Cyan)),
+            Span::styled(
+                format!("{check} "),
+                if f.post { Style::new().fg(Color::Green) } else { DIM },
+            ),
+            Span::styled(format!("{}. ", f.n), base.bold()),
+            Span::styled(format!("{} · {} · {}%  ", f.severity, f.label, f.confidence), sev),
+            Span::styled(place, Style::new().fg(Color::Cyan)),
+        ])
+        .style(base),
+    );
+    let pad = |s: &str, style: Style, lines: &mut Vec<Line<'static>>| {
+        for l in wrap_lines(s, width.saturating_sub(6)) {
+            lines.push(Line::styled(format!("      {l}"), style));
+        }
+    };
+    pad(&f.claim, Style::new().bold(), &mut lines);
+    if selected {
+        pad(&f.detail, Style::new().fg(Color::Gray), &mut lines);
+    }
+    let label = if f.edited.is_some() {
+        "Comment (edited):"
+    } else {
+        "Comment:"
+    };
+    lines.push(Line::styled(format!("      {label}"), Style::new().fg(Color::Yellow)));
+    pad(f.body(), Style::new(), &mut lines);
+    if let Some(r) = &f.reason {
+        lines.push(Line::styled(format!("      skipped: {r}"), DIM));
+    }
+    if let Some(s) = f.sent_at.as_deref().and_then(ts) {
+        let outcome = f
+            .outcome
+            .as_deref()
+            .map(|o| format!(", then {o} on GitHub"))
+            .unwrap_or_default();
+        lines.push(Line::styled(
+            format!("      sent {}{outcome}", ago_phrase(s, app.now)),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
+    lines
+}
+
+fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+    let text = row
+        .draft_job()
+        .and_then(|j| j.output.as_ref())
+        .and_then(|o| o["explanation"].as_str().map(String::from))
+        .unwrap_or_else(|| "No draft yet. a asks the agent for one.".into());
+    let lines: Vec<Line> = wrap_lines(&text, width)
+        .into_iter()
+        .map(|l| {
+            if l.starts_with('#') {
+                Line::styled(l, Style::new().fg(Color::Yellow).bold())
+            } else {
+                Line::raw(l)
+            }
+        })
+        .collect();
+    (Text::from(lines), None, None)
+}
+
+/// Every agent run, then what the latest one did step by step.
+fn log(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+    let mut lines = vec![];
+    for j in row.jobs.iter().rev() {
+        let sha = &j.head_sha[..7.min(j.head_sha.len())];
+        let cost = j.cost_usd.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
+        let err = j
+            .error
+            .as_deref()
+            .map(|e| format!(" · {}", first_line(e)))
+            .unwrap_or_default();
+        lines.push(Line::raw(format!(
+            "run {} · {} at {sha} · {}{cost} · {}{err}",
+            j.id, j.kind, j.status, j.created_at
+        )));
+    }
+    if let Some(j) = row.latest_job() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!("Run {} · {}", j.id, jobs::job_dir(j.id).display()),
+            Style::new().fg(Color::Yellow).bold(),
+        ));
+        for l in jobs::log_lines(j.id) {
+            for w in wrap_lines(&l, width) {
+                lines.push(Line::raw(w));
+            }
+        }
+    } else {
+        lines.push(Line::styled("The agent hasn't run on this PR. a starts it.", DIM));
+    }
+    (Text::from(lines), Some(row.jobs.len()), None)
 }
 
 fn overview(row: &Row, app: &App) -> Text<'static> {
@@ -555,31 +905,48 @@ fn head_of(i: &Item, me: &str) -> String {
     item_summary(&plain, me)
 }
 
+/// Review requests, pushes, reviews and agent runs, oldest first.
 fn history(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
-    let events: Vec<&Item> = row
+    let mut events: Vec<(String, String, Style)> = row
         .items
         .iter()
         .filter(|i| matches!(i.kind.as_str(), "requested" | "head" | "review"))
+        .map(|i| {
+            let mut text = head_of(i, &row.me);
+            if i.kind == "review"
+                && let Some(c) = i.extra_str("commit")
+            {
+                text.push_str(&format!(" at {}", &c[..7.min(c.len())]));
+            }
+            let style = if i.author == row.me {
+                Style::new().fg(Color::Cyan)
+            } else {
+                Style::new()
+            };
+            (i.at.clone(), text, style)
+        })
         .collect();
+    for j in &row.jobs {
+        let sha = &j.head_sha[..7.min(j.head_sha.len())];
+        let text = match j.status.as_str() {
+            "done" => format!(
+                "agent drafted a {} at {sha} (${:.2})",
+                j.kind,
+                j.cost_usd.unwrap_or(0.0)
+            ),
+            s => format!("agent {} run at {sha}: {s}", j.kind),
+        };
+        events.push((j.created_at.clone(), text, Style::new().fg(Color::Green)));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0));
     let mut lines = vec![];
-    for i in &events {
-        let when = ts(&i.at)
+    for (at, text, style) in &events {
+        let when = ts(at)
             .map(|t| format!("{} ({})", t.format("%Y-%m-%d %H:%M"), ago_phrase(t, app.now)))
             .unwrap_or_default();
-        let mut text = head_of(i, &row.me);
-        if i.kind == "review"
-            && let Some(c) = i.extra_str("commit")
-        {
-            text.push_str(&format!(" at {}", &c[..7.min(c.len())]));
-        }
-        let style = if i.author == row.me {
-            Style::new().fg(Color::Cyan)
-        } else {
-            Style::new()
-        };
         lines.push(Line::from(vec![
             Span::styled(format!("{when:<28}"), DIM),
-            Span::styled(text, style),
+            Span::styled(text.clone(), *style),
         ]));
     }
     if events.is_empty() {
@@ -598,8 +965,16 @@ fn draw_help(f: &mut Frame, detail: bool) {
     let rows: &[(&str, &str)] = if detail {
         &[
             ("esc q", "back to the list (marks everything here seen)"),
-            ("1 2 3, tab", "overview, activity, history"),
-            ("j k, ^d ^u", "scroll"),
+            ("1-6, tab", "overview, draft, explanation, activity, history, log"),
+            ("j k", "draft: select a comment; elsewhere: scroll"),
+            ("space", "check or uncheck the comment for sending"),
+            ("e", "edit the comment in $EDITOR"),
+            ("r", "skip it with a reason (wrong, intentional, not now, taste)"),
+            ("S", "send checked comments as a pending review (asks y/n)"),
+            ("a", "ask the agent for a (new) draft"),
+            ("c", "continue the agent's session in Claude Code"),
+            ("R", "sync now"),
+            ("^d ^u", "scroll"),
             ("gg G", "top, bottom"),
             ("o, yy", "open in browser, copy link"),
         ]
@@ -611,7 +986,10 @@ fn draw_help(f: &mut Frame, detail: bool) {
             ("gg G, u", "top or bottom, undo"),
             ("tab, ⇧tab", "switch lists"),
             ("space, l h", "expand or collapse a task's items"),
-            ("enter", "details: overview, activity, history"),
+            ("enter", "details: draft, explanation, activity, history, log"),
+            ("a", "ask the agent for a draft"),
+            ("S", "send the checked draft comments (asks y/n)"),
+            ("c", "continue the agent's session in Claude Code"),
             ("w", "show whole titles"),
             ("x, s", "done (until something new), snooze"),
             ("o, yy", "open in browser, copy link"),
@@ -622,7 +1000,7 @@ fn draw_help(f: &mut Frame, detail: bool) {
             ("q", "quit"),
         ]
     };
-    let area = centered(f.area(), 64, rows.len() as u16 + 2);
+    let area = centered(f.area(), 76, rows.len() as u16 + 2);
     let lines: Vec<Line> = rows
         .iter()
         .map(|(k, v)| {
@@ -639,6 +1017,25 @@ fn draw_help(f: &mut Frame, detail: bool) {
                 .border_style(Style::new().fg(Color::Cyan))
                 .title(Line::from(" Keys ").centered())
                 .title_bottom(Line::from(" any key closes ").centered()),
+        ),
+        area,
+    );
+}
+
+fn draw_confirm(f: &mut Frame, app: &App) {
+    let Some((question, _)) = &app.confirm else { return };
+    let lines: Vec<Line> = wrap(question, 56)
+        .into_iter()
+        .map(|l| Line::from(l).centered())
+        .chain([Line::raw(""), key_hints(&[("y", "yes"), ("n", "no")]).centered()])
+        .collect();
+    let area = centered(f.area(), 60, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_style(Style::new().fg(Color::Yellow))
+                .title(Line::from(" Confirm ").centered()),
         ),
         area,
     );
