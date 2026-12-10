@@ -78,7 +78,7 @@ use_api_key = false         # jobs use Claude Code's own login; ANTHROPIC_API_KE
 timeout_minutes = 30
 
 [limits]
-max_cost_per_run_usd = 3
+max_cost_per_run_usd = 10
 
 [clones]                    # review in clones you have; others are cloned under the data folder
 "org/repo" = "~/code/repo"

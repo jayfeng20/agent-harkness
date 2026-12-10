@@ -452,18 +452,29 @@ pub fn jobs(conn: &Connection) -> Result<HashMap<i64, Vec<Job>>> {
     Ok(out)
 }
 
-pub fn job_started(conn: &Connection, id: i64, pid: u32, clone_dir: &str, now: &str) -> Result<()> {
+/// `pid` is the process that will record the result, so a dead pid means nobody will.
+pub fn job_started(conn: &Connection, id: i64, pid: u32, now: &str) -> Result<()> {
     conn.execute(
-        "UPDATE jobs SET status = 'running', pid = ?2, clone_dir = ?3, started_at = ?4 WHERE id = ?1",
-        params![id, pid, clone_dir, now],
+        "UPDATE jobs SET status = 'running', pid = ?2, started_at = ?3 WHERE id = ?1",
+        params![id, pid, now],
     )?;
     Ok(())
 }
 
-pub fn job_finished(conn: &Connection, job: &Job, now: &str) -> Result<()> {
+/// The commit the agent reviews (the PR's head when the job started) and where.
+pub fn job_checked_out(conn: &Connection, id: i64, head_sha: &str, clone_dir: &str) -> Result<()> {
     conn.execute(
+        "UPDATE jobs SET head_sha = ?2, clone_dir = ?3 WHERE id = ?1",
+        params![id, head_sha, clone_dir],
+    )?;
+    Ok(())
+}
+
+/// Records how a job ended, unless it has already ended. Returns false if it had.
+pub fn job_finished(conn: &Connection, job: &Job, now: &str) -> Result<bool> {
+    let n = conn.execute(
         "UPDATE jobs SET status = ?2, cost_usd = ?3, session_id = ?4, error = ?5, output = ?6, finished_at = ?7
-         WHERE id = ?1",
+         WHERE id = ?1 AND status IN ('queued', 'running')",
         params![
             job.id,
             job.status,
@@ -474,7 +485,7 @@ pub fn job_finished(conn: &Connection, job: &Job, now: &str) -> Result<()> {
             now
         ],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 /// One comment the agent drafted, and everything that happened to it since.
@@ -502,7 +513,7 @@ pub struct Finding {
     pub sent_comment_id: Option<i64>,
     pub sent_body: Option<String>,
     pub sent_at: Option<String>,
-    /// What you did with it on GitHub: kept | edited | deleted | discarded
+    /// What you did with it on GitHub before submitting: kept | edited | deleted
     pub outcome: Option<String>,
 }
 
@@ -628,17 +639,19 @@ mod tests {
         let conn = memory();
         let task = upsert_task(&conn, &pr(1), "reviewer", true, "t0").unwrap();
         let id = create_job(&conn, task, "review", "sha1", "t1").unwrap();
-        job_started(&conn, id, 42, "/c", "t2").unwrap();
+        job_started(&conn, id, 42, "t2").unwrap();
+        job_checked_out(&conn, id, "sha2", "/c").unwrap();
         let mut job = job(&conn, id).unwrap();
         assert_eq!(
-            (job.status.as_str(), job.pid, job.clone_dir.as_deref()),
-            ("running", Some(42), Some("/c"))
+            (job.status.as_str(), job.pid, job.head_sha.as_str()),
+            ("running", Some(42), "sha2")
         );
 
         job.status = "done".into();
         job.cost_usd = Some(1.5);
         job.output = Some(serde_json::json!({"verdict": {"kind": "looks good"}}));
-        job_finished(&conn, &job, "t3").unwrap();
+        assert!(job_finished(&conn, &job, "t3").unwrap());
+        assert!(!job_finished(&conn, &job, "t4").unwrap(), "a job ends once");
         let f = Finding {
             job_id: id,
             task_id: task,

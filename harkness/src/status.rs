@@ -218,12 +218,12 @@ impl Facts {
         }
     }
 
-    /// The latest job, if it was started in the current review cycle.
-    fn cycle_job(&self) -> Option<&JobFacts> {
-        self.job.as_ref().filter(|j| match (self.request_at, j.created_at) {
-            (Some(req), Some(created)) => created >= req,
-            _ => true,
-        })
+    /// The latest job, unless a newer request or your own submitted review has superseded it.
+    fn current_job(&self) -> Option<&JobFacts> {
+        let since = self.request_at.max(self.my_review_at);
+        self.job
+            .as_ref()
+            .filter(|j| since.is_none_or(|s| j.created_at.is_some_and(|c| c >= s)))
     }
 
     fn others_after(&self, t: Option<Ts>) -> usize {
@@ -286,22 +286,28 @@ pub fn status(f: &Facts) -> Status {
     if f.snooze_until.is_some_and(|s| s > f.now) {
         return Status::Snoozed;
     }
+    // What you started (a pending review, an agent run) comes before what others did, whatever
+    // your role: you can ask for a draft of any PR, your own included.
+    if f.my_pending {
+        return Status::Sent;
+    }
+    if let Some(j) = f.current_job() {
+        return match j.status.as_str() {
+            "queued" => Status::Queued,
+            "running" => Status::Drafting,
+            "failed" => Status::Failed,
+            _ if j.head_sha != f.head_sha => Status::Stale,
+            _ => Status::DraftReady,
+        };
+    }
     let unseen = f.unseen();
     match f.role {
         r if r.reviews() => {
-            if f.my_pending {
-                Status::Sent
-            } else if f.cycle_open() {
-                match f.cycle_job() {
-                    Some(j) => match j.status.as_str() {
-                        "queued" => Status::Queued,
-                        "running" => Status::Drafting,
-                        "failed" => Status::Failed,
-                        _ if j.head_sha != f.head_sha => Status::Stale,
-                        _ => Status::DraftReady,
-                    },
-                    None if f.my_review_at.is_some() => Status::ReReview,
-                    None => Status::New,
+            if f.cycle_open() {
+                if f.my_review_at.is_some() {
+                    Status::ReReview
+                } else {
+                    Status::New
                 }
             } else if f.my_review_at.is_none() {
                 // Reviewer role with no open request and no review: the request was withdrawn.
@@ -629,6 +635,25 @@ mod tests {
         ];
         assert_eq!(with_job(&base, &again, "done", "h1", "02T11:00"), Status::ReReview);
         assert_eq!(with_job(&base, &again, "done", "h1", "04T01:00"), Status::DraftReady);
+
+        // Asking for a draft on a PR you already reviewed shows it too.
+        let reviewed = [requested("02T10:00"), review(ME, "03T00:00", "COMMENTED")];
+        let done = Task {
+            requested: false,
+            ..base.clone()
+        };
+        assert_eq!(
+            with_job(&done, &reviewed, "running", "h1", "03T01:00"),
+            Status::Drafting
+        );
+        assert_eq!(with_job(&done, &reviewed, "done", "h1", "02T11:00"), Status::Reviewed);
+
+        // On your own PR too.
+        let mine = Task {
+            role: "author".into(),
+            ..base.clone()
+        };
+        assert_eq!(with_job(&mine, &[], "done", "h1", "02T11:00"), Status::DraftReady);
 
         // Sending wins over the draft.
         let sent = [requested("02T10:00"), review(ME, "02T12:00", "PENDING")];

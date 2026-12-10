@@ -118,7 +118,11 @@ pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
     let inline_ids: HashSet<i64> = inline.iter().map(|f| f.id).collect();
 
     // Match the created comments back to findings, so their fate can be read back later.
-    let created = github::api(&task.pr.host, &[&format!("{endpoint}/{review_id}/comments")], None)?;
+    let created = github::api(
+        &task.pr.host,
+        &[&format!("{endpoint}/{review_id}/comments?per_page=100")],
+        None,
+    )?;
     let mut created: Vec<&Value> = created.as_array().into_iter().flatten().collect();
     let at = fmt_ts(now());
     let tx = conn.unchecked_transaction()?;
@@ -160,11 +164,8 @@ pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
 /// A sent finding's fate once the review is submitted.
 pub fn outcome(f: &Finding, comments: &[(i64, String, String)], review_body: &str) -> &'static str {
     let sent = f.sent_body.as_deref().unwrap_or("").trim();
-    if f.sent_comment_id.is_none() && !f.path.is_empty() && comments.iter().all(|c| c.1 != f.path) {
-        // It went in the review body.
-        return if review_body.contains(sent) { "kept" } else { "deleted" };
-    }
     // GitHub keeps a pending comment's id when the review is submitted; path + text is the fallback.
+    // Findings sent in the review body have neither, so they fall through to the body check.
     let found = f
         .sent_comment_id
         .and_then(|id| comments.iter().find(|c| c.0 == id))
@@ -172,12 +173,12 @@ pub fn outcome(f: &Finding, comments: &[(i64, String, String)], review_body: &st
     match found {
         Some(c) if c.2.trim() == sent => "kept",
         Some(_) => "edited",
-        None if f.path.is_empty() && review_body.contains(sent) => "kept",
+        None if review_body.contains(sent) => "kept",
         None => "deleted",
     }
 }
 
-/// Records what happened to sent findings whose review has since been submitted or discarded.
+/// Records what you kept, edited or deleted of sent findings once their review is submitted.
 pub fn read_back(conn: &Connection, host: &str) -> Result<()> {
     let mut by_review: HashMap<i64, Vec<Finding>> = HashMap::new();
     for f in db::findings(conn)?.into_values().flatten() {
@@ -194,11 +195,12 @@ pub fn read_back(conn: &Connection, host: &str) -> Result<()> {
         }
         let endpoint = format!("repos/{}/pulls/{}/reviews/{review_id}", task.pr.repo, task.pr.number);
         let (review_body, comments) = match github::api(host, &[&endpoint], None) {
-            Err(e) if e.to_string().contains("404") => (None, vec![]),
+            // Matching "404" alone would also match PR and review numbers in the endpoint.
+            Err(e) if e.to_string().contains("(HTTP 404)") => (None, vec![]),
             Err(e) => return Err(e),
             Ok(r) if r["state"] == "PENDING" => continue,
             Ok(r) => {
-                let cs = github::api(host, &[&format!("{endpoint}/comments")], None)?;
+                let cs = github::api(host, &[&format!("{endpoint}/comments?per_page=100")], None)?;
                 let cs = cs
                     .as_array()
                     .into_iter()
@@ -212,10 +214,16 @@ pub fn read_back(conn: &Connection, host: &str) -> Result<()> {
             }
         };
         for f in &mut fs {
-            f.outcome = Some(match &review_body {
-                None => "discarded".into(),
-                Some(body) => outcome(f, &comments, body).into(),
-            });
+            match &review_body {
+                // You discarded the pending review: nothing was decided, so the comments can be sent again.
+                None => {
+                    f.sent_review_id = None;
+                    f.sent_comment_id = None;
+                    f.sent_body = None;
+                    f.sent_at = None;
+                }
+                Some(body) => f.outcome = Some(outcome(f, &comments, body).into()),
+            }
             db::update_finding(conn, f)?;
         }
     }
@@ -285,5 +293,10 @@ mod tests {
             "kept"
         );
         assert_eq!(outcome(&sent(None, "", "- general"), &comments, "nothing"), "deleted");
+        // In the body, on a file that also has inline comments.
+        assert_eq!(
+            outcome(&sent(None, "a.rs", "- **a.rs:50**: y"), &comments, "- **a.rs:50**: y"),
+            "kept"
+        );
     }
 }

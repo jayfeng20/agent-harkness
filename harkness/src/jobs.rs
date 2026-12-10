@@ -1,7 +1,8 @@
 //! Runs the review skill headlessly with Claude Code and stores what it drafted.
 //!
-//! A job only ever reads: its tools are read-only and it has no way to post. Sending is a
-//! separate step the user confirms (`send.rs`).
+//! A job gets a checkout of the PR and tools that read, and nothing that posts. Sending is a
+//! separate step the user confirms (`send.rs`). The tool list is a guard, not a sandbox: it also
+//! leaves out commands whose options can run programs or write files (see `ALLOWED_TOOLS`).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::config::{self, Config};
 use crate::db::{self, Finding, Job, Task};
+use crate::github;
 use crate::util::{fmt_ts, now};
 
 /// What `/review-pr` must return; mirrors the sections of its `verify-findings.md`.
@@ -56,8 +58,11 @@ pub const REVIEW_SCHEMA: &str = r#"{
   "required": ["explanation", "verdict", "findings", "check_yourself", "ask_author", "nits", "done_well", "filtered_out"]
 }"#;
 
-/// Read-only tools only. `gh api` is left out on purpose: with `-f` it becomes a POST, and the
-/// PR's comments are handed to the agent in a file instead.
+/// Tools that only read. Left out because their options can run programs, write or post:
+/// `git grep` (`-O<cmd>` runs a command, in spellings no pattern can list: `-nOsh`, `--open=`),
+/// `git fetch` (`--upload-pack`), `git remote` (`add`, `set-url`) and `gh api` (`-f` makes it a
+/// POST). Instead, harkness fetches the PR itself, checks its head out for Read, Grep and Glob,
+/// and writes the PR's comments to a file.
 const ALLOWED_TOOLS: &[&str] = &[
     "Read",
     "Grep",
@@ -67,29 +72,57 @@ const ALLOWED_TOOLS: &[&str] = &[
     "Bash(gh pr diff *)",
     "Bash(gh pr checks *)",
     "Bash(gh issue view *)",
-    "Bash(gh auth status *)",
-    "Bash(git fetch *)",
     "Bash(git diff *)",
     "Bash(git show *)",
     "Bash(git log *)",
     "Bash(git rev-parse *)",
-    "Bash(git remote *)",
     "Bash(git ls-files *)",
-    "Bash(git grep *)",
     "Bash(git merge-base *)",
+    "Bash(git remote -v)",
+];
+
+/// `--output=<file>` makes `git diff`, `git log` and `git show` write anywhere.
+const DENIED_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Bash(git * --output*)",
 ];
 
 pub fn job_dir(id: i64) -> PathBuf {
     config::data_dir().join("jobs").join(id.to_string())
 }
 
-/// Starts a review of the PR's current head. Returns the job id.
-pub fn enqueue(conn: &Connection, task: &Task, kind: &str) -> Result<i64> {
-    db::create_job(conn, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))
+/// Queues a review of the PR's current head: a re-review if you've reviewed it before. Returns
+/// the job id and its kind.
+pub fn enqueue(conn: &Connection, task: &Task, reviewed_before: bool) -> Result<(i64, &'static str)> {
+    let kind = if reviewed_before { "re-review" } else { "review" };
+    Ok((
+        db::create_job(conn, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))?,
+        kind,
+    ))
+}
+
+/// Runs a queued job in its own process, so it outlives the TUI and the terminal it runs in.
+pub fn spawn(job_id: i64) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    Command::new(std::env::current_exe()?)
+        .args(["run-job", &job_id.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own process group, so closing the terminal (SIGHUP) doesn't kill it.
+        .process_group(0)
+        .spawn()
+        .context("starting the job")?;
+    Ok(())
 }
 
 /// Where to review `repo`: a clone named in `[clones]`, else one harkness keeps under the data
-/// folder, cloned without file contents (`--filter=blob:none`) so even big repos clone fast.
+/// folder. That one is a full clone: in a partial one (`--filter=blob:none`), history-wide commands
+/// like `git log -S` download file contents one at a time and take many minutes.
 pub fn clone_dir(cfg: &Config, host: &str, repo: &str) -> Result<PathBuf> {
     if let Some(dir) = cfg.clones.get(repo) {
         let dir = dir
@@ -114,7 +147,6 @@ pub fn clone_dir(cfg: &Config, host: &str, repo: &str) -> Result<PathBuf> {
                 &format!("{host}/{repo}"),
                 &dir.to_string_lossy(),
                 "--",
-                "--filter=blob:none",
                 "-q",
             ])
             .output()
@@ -134,9 +166,28 @@ pub fn rules_path(repo: &str) -> PathBuf {
     config::config_dir().join("rules").join(format!("{repo}.md"))
 }
 
-fn prompt(task: &Task, job: &Job, clone: &Path, dir: &Path, last_review_commit: Option<&str>) -> String {
+/// What harkness prepared before the agent starts.
+struct Prepared {
+    clone: PathBuf,
+    /// `<remote>/<base branch>`, freshly fetched.
+    base: String,
+    /// The PR's head when the job started; the agent reviews exactly this commit.
+    head: String,
+    tree: Checkout,
+}
+
+fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: Option<&str>) -> String {
     let mut notes = vec![
-        format!("local clone: {}", clone.display()),
+        format!("local clone: {}", p.clone.display()),
+        format!(
+            "harkness already fetched the PR, so don't fetch: <base> is {} and <head> is {}",
+            p.base, p.head
+        ),
+        format!(
+            "a checkout of <head> is at {}: read and search the PR's code there with Read, Grep and Glob, \
+             since git grep isn't available",
+            p.tree.dir.display()
+        ),
         format!(
             "the PR's existing comments are in {}, so don't fetch them with gh api",
             dir.join("comments.json").display()
@@ -153,10 +204,101 @@ fn prompt(task: &Task, job: &Job, clone: &Path, dir: &Path, last_review_commit: 
         notes.push(format!(
             "this is a re-review: I last reviewed at commit {sha}, so focus on what changed since \
              (git diff {sha}...{}) and on whether my earlier comments were addressed",
-            job.head_sha
+            p.head
         ));
     }
     format!("/review-pr {} ({})", task.pr.url, notes.join("; "))
+}
+
+/// Runs git in `dir` for harkness's own housekeeping.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        // The clone may be the user's own: their hooks and LFS downloads have no business here.
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .output()
+        .context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The remote in `clone` that points at `host/repo`, whether by HTTPS or SSH.
+fn remote_for(clone: &Path, host: &str, repo: &str) -> Result<String> {
+    let want = format!("{host}/{repo}").to_lowercase();
+    git(clone, &["remote", "-v"])?
+        .lines()
+        .find_map(|l| {
+            let mut parts = l.split_whitespace();
+            let (name, url) = (parts.next()?, parts.next()?);
+            let url = url.trim_end_matches(".git").replace(':', "/").to_lowercase();
+            url.ends_with(&want).then(|| name.to_string())
+        })
+        .with_context(|| format!("no remote in {} points at {host}/{repo}", clone.display()))
+}
+
+/// A worktree of the PR's head, removed when dropped.
+struct Checkout {
+    clone: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = git(
+            &self.clone,
+            &["worktree", "remove", "--force", &self.dir.to_string_lossy()],
+        );
+    }
+}
+
+/// Fetches the PR as it is on GitHub now and checks its head out into the job folder.
+fn prepare(cfg: &Config, task: &Task, dir: &Path) -> Result<Prepared> {
+    let clone = clone_dir(cfg, &task.pr.host, &task.pr.repo)?;
+    // The queue can be a poll behind; review what's on GitHub now.
+    let (pr, _) = github::pr_by_number(&task.pr.host, &task.pr.repo, task.pr.number)?;
+    let remote = remote_for(&clone, &task.pr.host, &task.pr.repo)?;
+    let base = format!("{remote}/{}", pr.base_ref);
+    git(
+        &clone,
+        &[
+            "fetch",
+            "-q",
+            &remote,
+            &format!("+refs/heads/{}:refs/remotes/{base}", pr.base_ref),
+            &format!("pull/{}/head", pr.number),
+        ],
+    )?;
+    let tree = Checkout {
+        clone: clone.clone(),
+        dir: dir.join("tree"),
+    };
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            "-f",
+            &tree.dir.to_string_lossy(),
+            &pr.head_sha,
+        ],
+    )?;
+    Ok(Prepared {
+        clone,
+        base,
+        head: pr.head_sha,
+        tree,
+    })
 }
 
 /// The PR's comments, so the agent doesn't repeat them.
@@ -178,16 +320,19 @@ pub fn run(conn: &Connection, cfg: &Config, job_id: i64) -> Result<()> {
     if let Err(e) = &result {
         job.status = "failed".into();
         job.error = Some(format!("{e:#}"));
+        db::job_finished(conn, &job, &fmt_ts(now()))?;
     }
-    db::job_finished(conn, &job, &fmt_ts(now()))?;
     result
 }
 
 fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
+    db::job_started(conn, job.id, std::process::id(), &fmt_ts(now()))?;
     let task = db::task(conn, job.task_id)?.context("task is gone")?;
     let dir = job_dir(job.id);
     std::fs::create_dir_all(&dir)?;
-    let clone = clone_dir(cfg, &task.pr.host, &task.pr.repo)?;
+    let prepared = prepare(cfg, &task, &dir)?;
+    job.head_sha = prepared.head.clone();
+    db::job_checked_out(conn, job.id, &prepared.head, &prepared.clone.to_string_lossy())?;
     write_comments(conn, &task, &dir)?;
     let me = db::get_meta(conn, &format!("login:{}", task.pr.host))?.unwrap_or_default();
     let last_review_commit = db::items(conn)?
@@ -197,17 +342,17 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
         .filter(|i| i.kind == "review" && i.author == me && i.extra_str("state") != Some("PENDING"))
         .filter_map(|i| i.extra_str("commit").map(String::from))
         .next_back();
-    let prompt = prompt(&task, job, &clone, &dir, last_review_commit.as_deref());
+    let prompt = prompt(&task, job, &prepared, &dir, last_review_commit.as_deref());
     std::fs::write(dir.join("prompt.txt"), &prompt)?;
 
     let mut cmd = Command::new(&cfg.engine.command);
-    cmd.current_dir(&clone)
+    cmd.current_dir(&prepared.clone)
         .args(["-p", &prompt, "--output-format", "stream-json", "--verbose"])
         .args(["--json-schema", REVIEW_SCHEMA])
         .args(["--max-budget-usd", &cfg.limits.max_cost_per_run_usd.to_string()])
         .args(["--model", &cfg.engine.model])
         .args(["--allowedTools", &ALLOWED_TOOLS.join(",")])
-        .args(["--disallowedTools", "Write,Edit,NotebookEdit,WebFetch,WebSearch"])
+        .args(["--disallowedTools", &DENIED_TOOLS.join(",")])
         .arg("--add-dir")
         .arg(&dir)
         .stdin(Stdio::null())
@@ -217,21 +362,90 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
         cmd.env_remove("ANTHROPIC_API_KEY");
     }
     let mut child = cmd.spawn().with_context(|| format!("running {}", cfg.engine.command))?;
-    db::job_started(conn, job.id, child.id(), &clone.to_string_lossy(), &fmt_ts(now()))?;
 
+    // `claude -p` doesn't exit after answering while a command the agent started in the background
+    // still runs, and when that command ends it starts another turn, paying again for an answer it
+    // already gave. So once the answer is written, it gets a few seconds to exit on its own.
+    const GRACE: Duration = Duration::from_secs(5);
     let deadline = Instant::now() + Duration::from_secs(cfg.engine.timeout_minutes * 60);
-    let status = loop {
+    let mut answered: Option<Instant> = None;
+    let stream = dir.join("stream.jsonl");
+    let ended = loop {
         if let Some(s) = child.try_wait()? {
-            break s;
+            break format!("exited with {s}");
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
+            kill_tree(child.id());
             bail!("timed out after {} minutes", cfg.engine.timeout_minutes);
+        }
+        if answered.is_none() && has_result(&stream) {
+            answered = Some(Instant::now());
+        }
+        if answered.is_some_and(|t| t.elapsed() > GRACE) {
+            kill_tree(child.id());
+            let _ = child.wait();
+            break "stopped after answering".into();
         }
         std::thread::sleep(Duration::from_millis(500));
     };
+    finish(conn, job).with_context(|| format!("{} {ended}", cfg.engine.command))
+}
 
-    let stream = std::fs::read_to_string(dir.join("stream.jsonl"))?;
+/// The agent has written its final answer. Only the end of the file is read: the stream can be
+/// megabytes, and the answer is its last line.
+fn has_result(stream: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(stream) else { return false };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(1 << 20)));
+    let mut tail = String::new();
+    let _ = f.read_to_string(&mut tail);
+    tail.contains(r#"{"type":"result""#)
+}
+
+/// Stops `pid` and every process it started, children first, so no background command outlives
+/// the job.
+fn kill_tree(pid: u32) {
+    for p in tree(pid).iter().rev() {
+        let _ = Command::new("kill").arg(p.to_string()).stderr(Stdio::null()).status();
+    }
+}
+
+/// `pid` and its descendants, parents before children.
+fn tree(pid: u32) -> Vec<u32> {
+    let ps = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output();
+    let pairs: Vec<(u32, u32)> = ps
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().map(|x| x.parse::<u32>());
+            Some((it.next()?.ok()?, it.next()?.ok()?))
+        })
+        .collect();
+    let mut tree = vec![pid];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        tree.extend(pairs.iter().filter(|(_, pp)| *pp == parent).map(|(p, _)| *p));
+        i += 1;
+    }
+    tree
+}
+
+fn alive(pid: i64) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Records the result the agent left at the end of `stream.jsonl`. On error, `job` still carries
+/// the cost and session, if the agent got that far.
+fn finish(conn: &Connection, job: &mut Job) -> Result<()> {
+    let dir = job_dir(job.id);
+    let stream = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
     let result = stream
         .lines()
         .rev()
@@ -239,11 +453,7 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
         .find(|v| v["type"] == "result");
     let Some(result) = result else {
         let err = std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default();
-        bail!(
-            "{} exited with {status} and no result: {}",
-            cfg.engine.command,
-            err.trim()
-        );
+        bail!("no result from the agent: {}", err.trim());
     };
     job.cost_usd = result["total_cost_usd"].as_f64();
     job.session_id = result["session_id"].as_str().map(String::from);
@@ -255,13 +465,15 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
             result["result"].as_str().unwrap_or("no output")
         );
     }
+    job.status = "done".into();
+    job.output = Some(output.clone());
     let tx = conn.unchecked_transaction()?;
+    if !db::job_finished(&tx, job, &fmt_ts(now()))? {
+        return Ok(()); // Someone else recorded it first.
+    }
     for (n, f) in output["findings"].as_array().into_iter().flatten().enumerate() {
         db::insert_finding(&tx, &finding_from(f, job, n as i64 + 1))?;
     }
-    job.status = "done".into();
-    job.output = Some(output.clone());
-    db::job_finished(&tx, job, &fmt_ts(now()))?;
     tx.commit()?;
     Ok(())
 }
@@ -285,20 +497,24 @@ fn finding_from(f: &Value, job: &Job, n: i64) -> Finding {
     }
 }
 
-/// A job whose process died with harkness (or the machine) would stay "running" forever.
+/// Ends jobs whose runner died (killed, or the machine restarted) so they don't stay "running"
+/// forever. The agent may have finished anyway, so its result is kept if there is one.
 pub fn reap_orphans(conn: &Connection, jobs: &[Job]) -> Result<()> {
     for job in jobs.iter().filter(|j| j.status == "running") {
-        let alive = job.pid.is_some_and(|pid| {
-            Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
-        if !alive {
-            let mut j = job.clone();
+        let alive = job.pid.is_some_and(alive);
+        if alive {
+            continue;
+        }
+        if let Some(clone) = &job.clone_dir {
+            drop(Checkout {
+                clone: clone.into(),
+                dir: job_dir(job.id).join("tree"),
+            });
+        }
+        let mut j = job.clone();
+        if let Err(e) = finish(conn, &mut j) {
             j.status = "failed".into();
-            j.error = Some("interrupted: the agent process is gone".into());
+            j.error = Some(format!("interrupted: {e:#}"));
             db::job_finished(conn, &j, &fmt_ts(now()))?;
         }
     }
@@ -383,17 +599,38 @@ mod tests {
         };
         let job = Job {
             kind: "re-review".into(),
-            head_sha: "new".into(),
             ..Job::default()
         };
-        let p = prompt(&task, &job, Path::new("/c"), Path::new("/j"), Some("old"));
+        let prepared = Prepared {
+            clone: "/c".into(),
+            base: "origin/main".into(),
+            head: "new".into(),
+            tree: Checkout {
+                clone: "/nonexistent".into(),
+                dir: "/j/tree".into(),
+            },
+        };
+        let p = prompt(&task, &job, &prepared, Path::new("/j"), Some("old"));
         assert!(p.starts_with("/review-pr https://github.com/o/r/pull/1 (local clone: /c;"));
+        assert!(p.contains("<base> is origin/main and <head> is new"));
         assert!(p.contains("git diff old...new"));
         let first = Job {
             kind: "review".into(),
             ..job
         };
-        assert!(!prompt(&task, &first, Path::new("/c"), Path::new("/j"), Some("old")).contains("re-review"));
+        assert!(!prompt(&task, &first, &prepared, Path::new("/j"), Some("old")).contains("re-review"));
+    }
+
+    #[test]
+    fn kill_tree_stops_background_children() {
+        let mut child = Command::new("sh").args(["-c", "sleep 60 & wait"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let procs = tree(child.id());
+        assert!(procs.len() >= 2, "sh and its background sleep: {procs:?}");
+        kill_tree(child.id());
+        child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(procs.iter().all(|p| !alive(*p as i64)));
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub struct Detail {
     pub scroll: u16,
     /// Selected finding in the Draft section.
     pub finding: usize,
+    /// Scroll the selected finding into view on the next draw.
+    pub reveal: bool,
 }
 
 /// Something that needs y/n before it happens.
@@ -349,6 +351,11 @@ impl App {
             KeyCode::Char('a') => return self.start_job(),
             KeyCode::Char('S') => return self.ask_send(),
             KeyCode::Char('c') => return self.continue_in_claude(),
+            KeyCode::Char('R') => {
+                let _ = self.sync_now.send(());
+                self.message = Some("syncing…".into());
+                return Ok(());
+            }
             _ => {}
         }
         if self.detail.is_some() {
@@ -400,6 +407,7 @@ impl App {
                         section,
                         scroll: 0,
                         finding: 0,
+                        reveal: true,
                     });
                 }
             }
@@ -407,10 +415,6 @@ impl App {
             (_, KeyCode::Char('o')) => self.open(self.selected().map(|r| r.task.pr.url.clone())),
             (_, KeyCode::Char('x')) => self.toggle_done()?,
             (_, KeyCode::Char('s')) => self.toggle_snooze()?,
-            (_, KeyCode::Char('R')) => {
-                let _ = self.sync_now.send(());
-                self.message = Some("syncing…".into());
-            }
             (_, KeyCode::Char('/')) => {
                 self.mode = Mode::Filter;
                 self.input = self.filter.clone();
@@ -440,6 +444,7 @@ impl App {
             (Some('g'), KeyCode::Char('g')) => {
                 d.scroll = 0;
                 d.finding = 0;
+                d.reveal = true;
             }
             (_, KeyCode::Char(c @ ('y' | 'g'))) => self.pending = Some(c),
             (_, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace) => self.close_detail()?,
@@ -457,8 +462,14 @@ impl App {
                     d.scroll = 0;
                 }
             }
-            (_, KeyCode::Char('j') | KeyCode::Down) if in_draft => d.finding = (d.finding + 1).min(findings - 1),
-            (_, KeyCode::Char('k') | KeyCode::Up) if in_draft => d.finding = d.finding.saturating_sub(1),
+            (_, KeyCode::Char('j') | KeyCode::Down) if in_draft => {
+                d.finding = (d.finding + 1).min(findings - 1);
+                d.reveal = true;
+            }
+            (_, KeyCode::Char('k') | KeyCode::Up) if in_draft => {
+                d.finding = d.finding.saturating_sub(1);
+                d.reveal = true;
+            }
             (_, KeyCode::Char(' ')) if in_draft => self.toggle_post()?,
             (_, KeyCode::Char('e')) if in_draft => {
                 if let Some((finding, job_id)) = self.selected_finding() {
@@ -482,6 +493,7 @@ impl App {
             (_, KeyCode::Char('G')) => {
                 d.scroll = u16::MAX / 2;
                 d.finding = findings.saturating_sub(1);
+                d.reveal = true;
             }
             (_, KeyCode::Char('o')) => {
                 let url = self.detail_row().map(|r| r.task.pr.url.clone());
@@ -615,19 +627,8 @@ impl App {
             self.message = Some("the agent is already on it".into());
             return Ok(());
         }
-        let kind = if row.facts.my_review_at.is_some() && row.facts.cycle_open() {
-            "re-review"
-        } else {
-            "review"
-        };
-        let job_id = jobs::enqueue(&self.conn, &row.task, kind)?;
-        let cfg = self.cfg.clone();
-        std::thread::spawn(move || {
-            // Failures are recorded on the job and shown in the Log view.
-            if let Ok(conn) = db::open(&config::db_path()) {
-                let _ = jobs::run(&conn, &cfg, job_id);
-            }
-        });
+        let (job_id, kind) = jobs::enqueue(&self.conn, &row.task, row.facts.my_review_at.is_some())?;
+        jobs::spawn(job_id)?;
         self.message = Some(format!("drafting a {kind}; the status changes when it's ready"));
         self.reload()
     }
@@ -669,8 +670,9 @@ impl App {
                     anyhow::bail!("{editor} exited with {status}");
                 }
                 let text = std::fs::read_to_string(&path)?.trim_end().to_string();
-                if text != finding.comment.trim_end() {
-                    finding.edited = Some(text);
+                if text != finding.body().trim_end() {
+                    // Editing back to the agent's text undoes the edit.
+                    finding.edited = (text != finding.comment.trim_end()).then_some(text);
                     finding.post = true;
                     finding.reason = None;
                 }

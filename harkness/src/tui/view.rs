@@ -503,9 +503,19 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     let max_scroll = text.lines.len().saturating_sub(1) as u16;
     let crumb = crumbs_line(app, t, section);
     let d = app.detail.as_mut().unwrap();
-    // In the draft, the selected comment drives the scroll.
-    if let Some(at) = at {
-        d.scroll = at.saturating_sub(1) as u16;
+    if let Some((start, end)) = at.filter(|_| d.reveal) {
+        // Scroll only as far as needed to show the selected comment, so the verdict above the
+        // first one stays visible.
+        let height = body.height.saturating_sub(2) as usize;
+        let scroll = d.scroll as usize;
+        if finding == 0 {
+            d.scroll = 0;
+        } else if start < scroll {
+            d.scroll = start as u16;
+        } else if end > scroll + height {
+            d.scroll = end.saturating_sub(height).min(start) as u16;
+        }
+        d.reveal = false;
     }
     d.scroll = d.scroll.min(max_scroll);
     let para = Paragraph::new(text)
@@ -520,7 +530,7 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     f.render_widget(crumb, crumbs);
 }
 
-fn with_none((text, count): (Text<'static>, Option<usize>)) -> (Text<'static>, Option<usize>, Option<usize>) {
+fn with_none((text, count): (Text<'static>, Option<usize>)) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
     (text, count, None)
 }
 
@@ -568,7 +578,12 @@ fn wrap_lines(s: &str, width: usize) -> Vec<String> {
 
 /// The agent's draft. Returns the text, the comment count, and the line where the selected
 /// comment starts.
-fn draft(row: &Row, app: &App, selected: usize, width: usize) -> (Text<'static>, Option<usize>, Option<usize>) {
+fn draft(
+    row: &Row,
+    app: &App,
+    selected: usize,
+    width: usize,
+) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
     let mut lines: Vec<Line> = vec![];
     let Some(job) = row.draft_job() else {
         let msg = match row.latest_job() {
@@ -594,24 +609,28 @@ fn draft(row: &Row, app: &App, selected: usize, width: usize) -> (Text<'static>,
         .and_then(ts)
         .map(|t| ago_phrase(t, app.now))
         .unwrap_or_default();
+    // Every line here is wrapped to `width` up front, so line numbers match what's drawn and the
+    // selected comment can be scrolled into view.
     lines.push(Line::from(vec![
         Span::styled(
             v["kind"].as_str().unwrap_or("?").to_string(),
             Style::new().bold().fg(Color::Green),
         ),
-        Span::styled(format!(" ({}% sure)  ", v["confidence"].as_i64().unwrap_or(0)), DIM),
-        Span::raw(v["why"].as_str().unwrap_or("").to_string()),
+        Span::styled(format!(" ({}% sure)", v["confidence"].as_i64().unwrap_or(0)), DIM),
     ]));
+    for l in wrap_lines(v["why"].as_str().unwrap_or(""), width) {
+        lines.push(Line::raw(l));
+    }
     let sha = &job.head_sha[..7.min(job.head_sha.len())];
     lines.push(Line::styled(
         format!("{} at {sha} · ${:.2} · {when}", job.kind, job.cost_usd.unwrap_or(0.0)),
         DIM,
     ));
     if job.head_sha != row.task.pr.head_sha {
-        lines.push(Line::styled(
-            "New commits since this draft. a drafts again; sending still pins comments to the reviewed commit.",
-            Style::new().fg(ORANGE),
-        ));
+        let warn = "New commits since this draft. a drafts again; sending still pins comments to the reviewed commit.";
+        for l in wrap_lines(warn, width) {
+            lines.push(Line::styled(l, Style::new().fg(ORANGE)));
+        }
     }
     if row.latest_job().is_some_and(|j| j.id != job.id && j.status != "done") {
         lines.push(Line::styled(
@@ -623,10 +642,11 @@ fn draft(row: &Row, app: &App, selected: usize, width: usize) -> (Text<'static>,
 
     let mut at = None;
     for (n, f) in row.findings.iter().enumerate() {
-        if n == selected {
-            at = Some(lines.len());
-        }
+        let start = lines.len();
         lines.extend(finding_lines(f, n == selected, width, app));
+        if n == selected {
+            at = Some((start, lines.len()));
+        }
         lines.push(Line::raw(""));
     }
     if row.findings.is_empty() {
@@ -733,7 +753,7 @@ fn finding_lines(f: &Finding, selected: bool, width: usize, app: &App) -> Vec<Li
     lines
 }
 
-fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<usize>) {
+fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
     let text = row
         .draft_job()
         .and_then(|j| j.output.as_ref())
@@ -753,7 +773,7 @@ fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option
 }
 
 /// Every agent run, then what the latest one did step by step.
-fn log(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<usize>) {
+fn log(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
     let mut lines = vec![];
     for j in row.jobs.iter().rev() {
         let sha = &j.head_sha[..7.min(j.head_sha.len())];
@@ -953,6 +973,7 @@ fn draw_help(f: &mut Frame, detail: bool) {
             ("S", "send checked comments as a pending review (asks y/n)"),
             ("a", "ask the agent for a (new) draft"),
             ("c", "continue the agent's session in Claude Code"),
+            ("R", "sync now"),
             ("^d ^u", "scroll"),
             ("gg G", "top, bottom"),
             ("o, yy", "open in browser, copy link"),

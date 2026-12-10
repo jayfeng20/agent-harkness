@@ -44,6 +44,9 @@ enum Cmd {
     Review { url: String },
     /// Send a PR's checked draft comments as a pending review, after you confirm
     Send { url: String },
+    /// Run a queued job (the TUI starts these)
+    #[command(hide = true)]
+    RunJob { id: i64 },
 }
 
 fn main() -> Result<()> {
@@ -67,12 +70,7 @@ fn main() -> Result<()> {
         Cmd::Review { url } => {
             let id = sync::add(&conn, &url)?;
             let row = load_row(&conn, &cfg, id)?;
-            let kind = if row.facts.my_review_at.is_some() {
-                "re-review"
-            } else {
-                "review"
-            };
-            let job_id = jobs::enqueue(&conn, &row.task, kind)?;
+            let (job_id, kind) = jobs::enqueue(&conn, &row.task, row.facts.my_review_at.is_some())?;
             eprintln!(
                 "Drafting a {kind} of {} (job {job_id}); progress: {}",
                 row.task.key(),
@@ -82,6 +80,7 @@ fn main() -> Result<()> {
             print_draft(&load_row(&conn, &cfg, id)?);
             Ok(())
         }
+        Cmd::RunJob { id } => jobs::run(&conn, &cfg, id),
         Cmd::Send { url } => {
             let (host, repo, number) = github::parse_pr_url(&url).context("expected a PR URL")?;
             let task =
@@ -94,6 +93,9 @@ fn main() -> Result<()> {
             }
             for f in &checked {
                 println!("{}:{}  {}", f.path, f.line, f.body());
+            }
+            if job.head_sha != row.task.pr.head_sha {
+                println!("The draft is for an older commit; the comments will be pinned to it.");
             }
             if confirm(&format!(
                 "Send {} comments to {} as a pending review?",

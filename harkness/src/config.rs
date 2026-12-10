@@ -25,14 +25,15 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    /// Passed to `claude --max-budget-usd`. A placeholder until real runs are measured.
+    /// Passed to `claude --max-budget-usd`. Reviews measured $0.85 (40 lines) to $2.20 (2,000
+    /// lines); a run that hits the cap is paid for and returns nothing, so keep headroom.
     pub max_cost_per_run_usd: f64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_cost_per_run_usd: 3.0,
+            max_cost_per_run_usd: 10.0,
         }
     }
 }
