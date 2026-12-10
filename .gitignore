@@ -1,0 +1,10 @@
+/target
+.DS_Store
+
+# Local data: never commit
+/local/
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
