@@ -16,10 +16,47 @@ pub struct Config {
     pub snooze_hours: i64,
     /// Comment authors whose activity never makes a task "new" again (bots are always ignored).
     pub ignore_authors: Vec<String>,
+    /// Show a desktop notification when a draft is ready.
+    pub notify: bool,
+    pub auto_run: AutoRun,
     pub limits: Limits,
+    /// PRs never drafted automatically; `a` still drafts them.
+    pub skip: Vec<Skip>,
     pub engine: Engine,
     /// Existing clones to review in, by `owner/repo`. Others are cloned under the data folder.
     pub clones: BTreeMap<String, String>,
+}
+
+/// Which events start a draft without you asking. Only requests that arrive after harkness first
+/// watched count, so the first start doesn't draft every old request at once.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoRun {
+    pub review_requested: bool,
+    /// Your review was requested again after you reviewed.
+    pub re_review_requested: bool,
+    pub team_review_requested: bool,
+    /// The author pushed after a draft you haven't sent yet.
+    pub redraft_stale: bool,
+}
+
+impl Default for AutoRun {
+    fn default() -> Self {
+        Self {
+            review_requested: true,
+            re_review_requested: true,
+            team_review_requested: false,
+            redraft_stale: true,
+        }
+    }
+}
+
+/// Matches PRs by repo (`owner/repo`), by author, or both.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Skip {
+    pub repo: Option<String>,
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,12 +65,23 @@ pub struct Limits {
     /// Passed to `claude --max-budget-usd`. Reviews measured $0.85 (40 lines) to $2.20 (2,000
     /// lines); a run that hits the cap is paid for and returns nothing, so keep headroom.
     pub max_cost_per_run_usd: f64,
+    /// Automatic runs stop for the day (local time) once finished runs have cost this much.
+    pub max_cost_per_day_usd: f64,
+    pub max_parallel_jobs: usize,
+    /// Wait until a PR has been quiet this long, so a burst of pushes or comments gets one draft.
+    pub wait_for_quiet_minutes: i64,
+    /// Larger PRs (additions + deletions) are only drafted when you press `a`.
+    pub max_changed_lines: i64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             max_cost_per_run_usd: 10.0,
+            max_cost_per_day_usd: 20.0,
+            max_parallel_jobs: 2,
+            wait_for_quiet_minutes: 5,
+            max_changed_lines: 1500,
         }
     }
 }
@@ -69,7 +117,10 @@ impl Default for Config {
             title_max: 48,
             snooze_hours: 4,
             ignore_authors: vec![],
+            notify: true,
+            auto_run: AutoRun::default(),
             limits: Limits::default(),
+            skip: vec![],
             engine: Engine::default(),
             clones: BTreeMap::new(),
         }
@@ -123,6 +174,16 @@ mod tests {
         let c: Config = toml::from_str("").unwrap();
         assert_eq!(c.title_max, 48);
         assert_eq!(c.hosts, ["github.com"]);
+    }
+
+    #[test]
+    fn readme_example_parses() {
+        let readme = include_str!("../../README.md");
+        let start = readme.find("```toml\nhosts").expect("README config example") + "```toml\n".len();
+        let example = &readme[start..start + readme[start..].find("```").unwrap()];
+        let c: Config = toml::from_str(example).unwrap();
+        assert_eq!(c.skip[0].repo.as_deref(), Some("org/huge-monorepo"));
+        assert_eq!(c.clones["org/repo"], "~/code/repo");
     }
 
     #[test]

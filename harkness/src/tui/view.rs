@@ -47,6 +47,7 @@ pub fn status_style(s: Status) -> Style {
         Status::DraftReady => s0.fg(Color::Green).bold(),
         Status::Stale => s0.fg(ORANGE),
         Status::Failed => s0.fg(Color::Red).bold(),
+        Status::Skipped => s0.fg(Color::Gray),
         Status::NewReplies(_) | Status::NewComments(_) => s0.fg(Color::Magenta).bold(),
         Status::CiFailed | Status::ChangesRequested => s0.fg(Color::Red),
         Status::Approved => s0.fg(Color::Green),
@@ -199,6 +200,14 @@ fn header_line(app: &App) -> Line<'static> {
     } else {
         spans.push(Span::styled("not synced yet", DIM));
     }
+    spans.push(Span::styled(
+        if info.auto_run {
+            "  auto-run on"
+        } else {
+            "  auto-run by the service"
+        },
+        DIM,
+    ));
     if app.spent_today > 0.0 {
         spans.push(Span::styled(format!("  agent ${:.2} today", app.spent_today), DIM));
     }

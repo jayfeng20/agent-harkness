@@ -1,0 +1,400 @@
+//! Starts drafts nobody asked for yet: the `[auto_run]` triggers, within `[limits]`. Runs in
+//! `harkness watch` (the background service) or, when no service is watching, in the TUI.
+
+use std::fs::{File, TryLockError};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+use crate::config::{self, Config, Skip};
+use crate::db::{self, Pr};
+use crate::jobs;
+use crate::queue::{self, Row};
+use crate::status::{Role, Status};
+use crate::sync;
+use crate::util::{Ts, first_line, fmt_ts, now, ts};
+
+/// Why a PR is never drafted automatically, if it isn't.
+pub fn skip_reason(pr: &Pr, cfg: &Config) -> Option<String> {
+    if cfg.skip.iter().any(|s| matches(s, pr)) {
+        return Some("a [[skip]] rule matches it".into());
+    }
+    if pr.is_draft {
+        return Some("it's a draft PR".into());
+    }
+    let size = pr.additions + pr.deletions;
+    if size > cfg.limits.max_changed_lines {
+        return Some(format!(
+            "{size} changed lines is over max_changed_lines ({})",
+            cfg.limits.max_changed_lines
+        ));
+    }
+    None
+}
+
+fn matches(s: &Skip, pr: &Pr) -> bool {
+    (s.repo.is_some() || s.author.is_some())
+        && s.repo.as_deref().is_none_or(|r| r.eq_ignore_ascii_case(&pr.repo))
+        && s.author.as_deref().is_none_or(|a| a == pr.author)
+}
+
+/// A task to draft now, and whether that's a re-review.
+#[derive(Debug, PartialEq)]
+pub struct Due {
+    pub task_id: i64,
+    pub reviewed_before: bool,
+}
+
+/// What to draft now, in your order, within the parallel and daily limits. `since` is when
+/// harkness first watched: older review requests wait for you to press `a`.
+pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
+    if queue::spent_today(rows, now) >= cfg.limits.max_cost_per_day_usd {
+        return vec![];
+    }
+    let busy = rows
+        .iter()
+        .flat_map(|r| &r.jobs)
+        .filter(|j| j.status == "queued" || j.status == "running")
+        .count();
+    let quiet = chrono::Duration::minutes(cfg.limits.wait_for_quiet_minutes);
+    rows.iter()
+        .filter(|r| wanted(r, cfg, since))
+        .filter(|r| ts(&r.task.pr.updated_at).is_none_or(|u| now - u >= quiet))
+        .take(cfg.limits.max_parallel_jobs.saturating_sub(busy))
+        .map(|r| Due {
+            task_id: r.task.id,
+            reviewed_before: r.facts.my_review_at.is_some(),
+        })
+        .collect()
+}
+
+fn wanted(r: &Row, cfg: &Config, since: Ts) -> bool {
+    let f = &r.facts;
+    let a = &cfg.auto_run;
+    if f.request_at.is_none_or(|t| t < since) {
+        return false;
+    }
+    match (r.status, f.role) {
+        (Status::New, Role::Reviewer) => a.review_requested,
+        (Status::ReReview, Role::Reviewer) => a.re_review_requested,
+        (Status::New | Status::ReReview, Role::Team) => a.team_review_requested,
+        (Status::Stale, Role::Reviewer | Role::Team) => a.redraft_stale && f.cycle_open(),
+        _ => false,
+    }
+}
+
+/// Starts what's due. Returns a line per job started.
+pub fn tick(conn: &Connection, cfg: &Config) -> Result<Vec<String>> {
+    let now = now();
+    let since = match db::get_meta(conn, "auto_since")?.as_deref().and_then(ts) {
+        Some(t) => t,
+        None => {
+            db::set_meta(conn, "auto_since", &fmt_ts(now))?;
+            now
+        }
+    };
+    let rows = queue::load(conn, cfg, now)?;
+    let mut started = vec![];
+    for d in due(&rows, cfg, now, since) {
+        let Some(row) = rows.iter().find(|r| r.task.id == d.task_id) else {
+            continue;
+        };
+        let (id, kind) = jobs::enqueue(conn, &row.task, d.reviewed_before)?;
+        jobs::spawn(id)?;
+        started.push(format!("{kind} of {} (job {id})", row.task.key()));
+    }
+    Ok(started)
+}
+
+/// Only one process starts automatic jobs; it holds this lock for as long as the file stays open.
+/// Returns `None` if another process holds it.
+pub fn try_lock() -> Result<Option<File>> {
+    let f = lock_file()?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn lock_file() -> Result<File> {
+    std::fs::create_dir_all(config::data_dir())?;
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config::data_dir().join("watch.lock"))?)
+}
+
+/// `harkness watch`: sync and start due drafts every `poll_seconds`, forever. If a TUI is already
+/// watching, waits for it to quit.
+pub fn run_forever() -> Result<()> {
+    let lock = lock_file()?;
+    if lock.try_lock().is_err() {
+        eprintln!("{} another harkness is watching; waiting for it to quit", fmt_ts(now()));
+        lock.lock()?;
+    }
+    let conn = db::open(&config::db_path())?;
+    let mut cfg = Config::load()?;
+    eprintln!(
+        "{} watching {} every {}s",
+        fmt_ts(now()),
+        cfg.hosts.join(", "),
+        cfg.poll_seconds
+    );
+    loop {
+        // Re-read the config each round, so edits apply without a restart.
+        match Config::load() {
+            Ok(c) => cfg = c,
+            Err(e) => eprintln!("{} config: {e:#}; keeping the previous one", fmt_ts(now())),
+        }
+        for host in &cfg.hosts {
+            if let Err(e) = sync::sync_host(&conn, host) {
+                eprintln!("{} sync {host}: {e:#}", fmt_ts(now()));
+            }
+        }
+        match tick(&conn, &cfg) {
+            Ok(started) => started
+                .iter()
+                .for_each(|s| eprintln!("{} started a {s}", fmt_ts(now()))),
+            Err(e) => eprintln!("{} auto-run: {e:#}", fmt_ts(now())),
+        }
+        std::thread::sleep(Duration::from_secs(cfg.poll_seconds));
+    }
+}
+
+/// Tells you a job you didn't start in the foreground has finished.
+pub fn notify_job(conn: &Connection, job_id: i64) {
+    let Ok(job) = db::job(conn, job_id) else { return };
+    let Ok(Some(task)) = db::task(conn, job.task_id) else {
+        return;
+    };
+    let body = match (job.status.as_str(), &job.output) {
+        ("done", Some(out)) => format!(
+            "Draft ready: {} · {} · {} comments",
+            task.key(),
+            out["verdict"]["kind"].as_str().unwrap_or("?"),
+            out["findings"].as_array().map(|f| f.len()).unwrap_or(0)
+        ),
+        _ => format!(
+            "Draft failed: {}: {}",
+            task.key(),
+            first_line(job.error.as_deref().unwrap_or("?"))
+        ),
+    };
+    notify("harkness", &body);
+}
+
+/// A desktop notification. Best effort: nothing happens where none is available.
+pub fn notify(title: &str, body: &str) {
+    let _ = if cfg!(target_os = "macos") {
+        // Passing the text as arguments avoids quoting it into the script.
+        Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+            ])
+            .args(["-e", "end run", title, body])
+            .output()
+    } else {
+        Command::new("notify-send").args([title, body]).output()
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Item, Job, Task};
+    use crate::util::fmt_ts;
+
+    const ME: &str = "me";
+
+    fn at(s: &str) -> String {
+        format!("2026-03-{s}:00Z")
+    }
+
+    fn row(id: i64, role: &str, requested_at: &str, jobs: Vec<Job>, cfg: &Config) -> Row {
+        let task = Task {
+            id,
+            role: role.into(),
+            requested: true,
+            first_seen: at("01T00:00"),
+            pr: Pr {
+                head_sha: "h1".into(),
+                updated_at: at(requested_at),
+                ..Pr::default()
+            },
+            ..Task::default()
+        };
+        let req = Item {
+            gh_id: format!("r{id}"),
+            kind: "requested".into(),
+            author: "al".into(),
+            at: at(requested_at),
+            extra: serde_json::json!({"reviewer": ME, "team": role == "team"}),
+            ..Item::default()
+        };
+        Row::new(
+            task,
+            vec![req],
+            jobs,
+            vec![],
+            ME.into(),
+            cfg,
+            ts(&at("10T00:00")).unwrap(),
+        )
+    }
+
+    fn run(rows: &[Row], cfg: &Config, since: &str) -> Vec<i64> {
+        due(rows, cfg, ts(&at("10T00:00")).unwrap(), ts(&at(since)).unwrap())
+            .into_iter()
+            .map(|d| d.task_id)
+            .collect()
+    }
+
+    #[test]
+    fn new_requests_after_watching_started() {
+        let cfg = Config::default();
+        let rows = [
+            row(1, "reviewer", "05T00:00", vec![], &cfg),
+            row(2, "reviewer", "02T00:00", vec![], &cfg),
+        ];
+        assert_eq!(
+            run(&rows, &cfg, "03T00:00"),
+            [1],
+            "#2 was requested before harkness watched"
+        );
+    }
+
+    #[test]
+    fn team_requests_only_when_turned_on() {
+        let mut cfg = Config::default();
+        let rows = [row(1, "team", "05T00:00", vec![], &cfg)];
+        assert!(run(&rows, &cfg, "03T00:00").is_empty());
+        cfg.auto_run.team_review_requested = true;
+        let rows = [row(1, "team", "05T00:00", vec![], &cfg)];
+        assert_eq!(run(&rows, &cfg, "03T00:00"), [1]);
+    }
+
+    #[test]
+    fn waits_for_quiet_and_respects_limits() {
+        let cfg = Config::default();
+        // Requested 2 minutes before "now": still within the 5-minute quiet period.
+        let fresh = row(1, "reviewer", "09T23:58", vec![], &cfg);
+        assert!(run(&[fresh], &cfg, "03T00:00").is_empty());
+
+        let busy = Job {
+            id: 9,
+            status: "running".into(),
+            created_at: at("05T01:00"),
+            ..Job::default()
+        };
+        let rows = [
+            row(1, "reviewer", "05T00:00", vec![busy], &cfg),
+            row(2, "reviewer", "05T00:00", vec![], &cfg),
+            row(3, "reviewer", "05T00:00", vec![], &cfg),
+        ];
+        assert_eq!(run(&rows, &cfg, "03T00:00"), [2], "one of two parallel slots is taken");
+
+        let spent = Job {
+            id: 8,
+            status: "done".into(),
+            head_sha: "h1".into(),
+            created_at: at("04T00:00"),
+            finished_at: Some(fmt_ts(ts(&at("10T00:00")).unwrap())),
+            cost_usd: Some(25.0),
+            ..Job::default()
+        };
+        let rows = [
+            row(1, "reviewer", "05T00:00", vec![], &cfg),
+            row(2, "added", "01T00:00", vec![spent], &cfg),
+        ];
+        assert!(
+            run(&rows, &cfg, "03T00:00").is_empty(),
+            "today's spend is over the daily cap"
+        );
+    }
+
+    #[test]
+    fn stale_drafts_are_redrafted_once() {
+        let cfg = Config::default();
+        let old = Job {
+            id: 1,
+            status: "done".into(),
+            head_sha: "h0".into(),
+            created_at: at("05T01:00"),
+            ..Job::default()
+        };
+        assert_eq!(
+            run(
+                &[row(1, "reviewer", "05T00:00", vec![old.clone()], &cfg)],
+                &cfg,
+                "03T00:00"
+            ),
+            [1]
+        );
+        let redone = Job {
+            id: 2,
+            head_sha: "h1".into(),
+            ..old.clone()
+        };
+        assert!(
+            run(
+                &[row(1, "reviewer", "05T00:00", vec![old, redone], &cfg)],
+                &cfg,
+                "03T00:00"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn skip_rules() {
+        let cfg = Config {
+            skip: vec![
+                Skip {
+                    repo: Some("o/huge".into()),
+                    author: None,
+                },
+                Skip {
+                    repo: None,
+                    author: Some("bot".into()),
+                },
+            ],
+            ..Config::default()
+        };
+        let pr = |repo: &str, author: &str| Pr {
+            repo: repo.into(),
+            author: author.into(),
+            ..Pr::default()
+        };
+        assert!(skip_reason(&pr("O/Huge", "al"), &cfg).is_some());
+        assert!(skip_reason(&pr("o/r", "bot"), &cfg).is_some());
+        assert!(skip_reason(&pr("o/r", "al"), &cfg).is_none());
+        assert!(
+            skip_reason(
+                &Pr {
+                    additions: 1000,
+                    deletions: 600,
+                    ..pr("o/r", "al")
+                },
+                &cfg
+            )
+            .is_some()
+        );
+        assert!(
+            skip_reason(
+                &Pr {
+                    is_draft: true,
+                    ..pr("o/r", "al")
+                },
+                &cfg
+            )
+            .is_some()
+        );
+    }
+}

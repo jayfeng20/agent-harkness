@@ -4,10 +4,12 @@ mod github;
 mod jobs;
 mod queue;
 mod send;
+mod service;
 mod status;
 mod sync;
 mod tui;
 mod util;
+mod watch;
 
 use std::io::Write;
 
@@ -44,17 +46,57 @@ enum Cmd {
     Review { url: String },
     /// Send a PR's checked draft comments as a pending review, after you confirm
     Send { url: String },
-    /// Run a queued job (the TUI starts these)
+    /// Sync and start automatic drafts every poll_seconds, in the foreground
+    Watch,
+    /// Run `harkness watch` in the background at login (macOS launchd)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Run a queued job (the TUI and the watcher start these)
     #[command(hide = true)]
     RunJob { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install and start it (again, after updating harkness)
+    Install,
+    /// Stop and remove it
+    Uninstall,
+    /// Show whether it's running
+    Status,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load()?;
     let Some(cmd) = cli.cmd else { return tui::run(cfg) };
+    match cmd {
+        Cmd::Watch => return watch::run_forever(),
+        Cmd::Service { action } => {
+            match action {
+                ServiceAction::Install => {
+                    service::install()?;
+                    println!(
+                        "Started. It syncs every {}s and drafts per [auto_run]; log: {}",
+                        cfg.poll_seconds,
+                        service::log_path().display()
+                    );
+                }
+                ServiceAction::Uninstall => {
+                    service::uninstall()?;
+                    println!("Stopped and removed.");
+                }
+                ServiceAction::Status => println!("{}", service::status()?),
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let conn = db::open(&config::db_path())?;
     match cmd {
+        Cmd::Watch | Cmd::Service { .. } => unreachable!(),
         Cmd::Sync => {
             for host in &cfg.hosts {
                 let n = sync::sync_host(&conn, host)?;
@@ -80,7 +122,13 @@ fn main() -> Result<()> {
             print_draft(&load_row(&conn, &cfg, id)?);
             Ok(())
         }
-        Cmd::RunJob { id } => jobs::run(&conn, &cfg, id),
+        Cmd::RunJob { id } => {
+            let result = jobs::run(&conn, &cfg, id);
+            if cfg.notify {
+                watch::notify_job(&conn, id);
+            }
+            result
+        }
         Cmd::Send { url } => {
             let (host, repo, number) = github::parse_pr_url(&url).context("expected a PR URL")?;
             let task =
