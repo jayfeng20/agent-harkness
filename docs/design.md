@@ -16,7 +16,7 @@ user's explicit yes.
 | Piece | What it is | Status |
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
-| `harnesses/pr-review/` skills | `/review-pr`, later `/respond-to-review`, `/learn-rules` | `/review-pr` done |
+| `harnesses/pr-review/` skills | `/review-pr`, `/respond-to-review`, later `/learn-rules` | `/review-pr`, `/respond-to-review` done |
 | `harkness/` | One Rust binary: TUI, background watcher, CLI | TUI, drafts, sending, auto-run and service done (M4, M7) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
@@ -104,7 +104,7 @@ an open TUI. A lock makes sure only one of them does; the header says which.
 | Your review requested again, after you reviewed | Re-review, focused on what changed since |
 | Review requested from your team | Off |
 | New commits after a draft you haven't sent (`stale`) | Draft again |
-| New comments on your PR | Draft replies and proposed fixes, never applied (M5) |
+| New comments from others on your PR | Draft replies, with fixes as patches harkness never applies |
 | New comments where you're involved; CI failed on your PR | Not planned yet: the queue already shows them |
 
 New commits after you've *reviewed* start nothing; only a new review request does. Auto-run counts
@@ -123,6 +123,7 @@ notify = true
 review_requested      = true
 re_review_requested   = true
 team_review_requested = false
+comments_on_my_pr     = true
 redraft_stale         = true
 
 [limits]
@@ -160,6 +161,13 @@ timeout_minutes = 30
   outside the diff, which GitHub rejects inline, go in the review body. Sync later reads the
   submitted review back and records each comment as kept, edited or deleted. If you discard the
   pending review instead, its comments become sendable again.
+- **Replies.** On your own PR, `a` runs `/respond-to-review` instead: for each open point from
+  others it decides agree, done, disagree, answer or ask you, and drafts the reply. A fix comes
+  as a patch against the head; harkness checks it with `git apply --check` and saves it in the
+  job folder for you to apply, but never touches your branch. `S` sends the checked replies as
+  one pending review: replies to line comments join their threads (through GraphQL, since the
+  REST API can't add a thread reply to a pending review), and replies to top-level comments go
+  in the review body under a quote. A newer comment from someone else supersedes the draft.
 - **Auth.** Jobs use the agent's own login by default. `harkness` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
   on whatever hosts it's logged into; if a host isn't, `harkness` asks you to run `gh auth login`.
@@ -170,8 +178,10 @@ timeout_minutes = 30
   options can still run programs. So the list leaves out `git grep` (`-O<cmd>` runs a command, in
   more spellings than a deny rule can catch), `git fetch` (`--upload-pack`), `git remote` (`add`)
   and `gh api` (`-f` makes it a POST), and denies `--output`, which makes `git diff`, `log` and
-  `show` write files. The agent searches the checkout with Read, Grep and Glob instead. Running
-  jobs in Claude Code's sandbox would be the stronger fix.
+  `show` write files. The agent searches the checkout with Read, Grep and Glob instead. The skills'
+  own `allowed-tools`, used when you run them yourself, pre-approve the same safe list, and the
+  README suggests the `--output` deny rule for your settings. Running jobs in Claude Code's sandbox
+  would be the stronger fix.
 
 ## Review memory
 
@@ -217,6 +227,6 @@ gitignored path.
 | M2 | Read-only TUI: tabs, statuses, reorder, done, snooze, undo, open, copy | It replaces checking GitHub notifications |
 | M3 | Run `/review-pr` from the TUI; findings panel; toggle, edit, reason; `S` + `y`; read back | One real PR goes through end to end from the TUI |
 | M4 | Automatic jobs, quiet period, cost caps, `stale`, notifications | A new review request reaches `draft ready` untouched |
-| M5 | `/respond-to-review`: replies and fixes on your PRs; `c` to continue in Claude | |
+| M5 | `/respond-to-review`: replies and fixes on your PRs; `c` to continue in Claude | Comments on your PR get drafted replies you send as a pending review |
 | M6 | `/learn-rules` and a stats view | |
 | M7 | Background service via launchd | Drafts are ready when you sit down |

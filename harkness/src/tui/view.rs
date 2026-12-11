@@ -384,9 +384,12 @@ fn draft_summary(row: &Row, app: &App) -> Option<String> {
             } else {
                 String::new()
             };
+            let what = match job.kind.as_str() {
+                "reply" => "replies".to_string(),
+                _ => out["verdict"]["kind"].as_str().unwrap_or("?").to_string(),
+            };
             format!(
-                "Draft: {} · {} comments, {checked} checked{sent} · ${:.2} · {}",
-                out["verdict"]["kind"].as_str().unwrap_or("?"),
+                "Draft: {what} · {} comments, {checked} checked{sent} · ${:.2} · {}",
                 row.findings.len(),
                 job.cost_usd.unwrap_or(0.0),
                 when(job.finished_at.as_deref())
@@ -620,15 +623,26 @@ fn draft(
         .unwrap_or_default();
     // Every line here is wrapped to `width` up front, so line numbers match what's drawn and the
     // selected comment can be scrolled into view.
-    lines.push(Line::from(vec![
-        Span::styled(
-            v["kind"].as_str().unwrap_or("?").to_string(),
+    let reply = job.kind == "reply";
+    if reply {
+        lines.push(Line::styled(
+            "Replies to your reviewers",
             Style::new().bold().fg(Color::Green),
-        ),
-        Span::styled(format!(" ({}% sure)", v["confidence"].as_i64().unwrap_or(0)), DIM),
-    ]));
-    for l in wrap_lines(v["why"].as_str().unwrap_or(""), width) {
-        lines.push(Line::raw(l));
+        ));
+        for l in wrap_lines(out["summary"].as_str().unwrap_or(""), width) {
+            lines.push(Line::raw(l));
+        }
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                v["kind"].as_str().unwrap_or("?").to_string(),
+                Style::new().bold().fg(Color::Green),
+            ),
+            Span::styled(format!(" ({}% sure)", v["confidence"].as_i64().unwrap_or(0)), DIM),
+        ]));
+        for l in wrap_lines(v["why"].as_str().unwrap_or(""), width) {
+            lines.push(Line::raw(l));
+        }
     }
     let sha = &job.head_sha[..7.min(job.head_sha.len())];
     lines.push(Line::styled(
@@ -652,17 +666,23 @@ fn draft(
     let mut at = None;
     for (n, f) in row.findings.iter().enumerate() {
         let start = lines.len();
-        lines.extend(finding_lines(f, n == selected, width, app));
+        lines.extend(finding_lines(f, n == selected, reply, width, app));
         if n == selected {
             at = Some((start, lines.len()));
         }
         lines.push(Line::raw(""));
     }
     if row.findings.is_empty() {
-        lines.push(Line::styled("No findings worth a comment.", DIM));
+        let none = if reply {
+            "No open points to answer."
+        } else {
+            "No findings worth a comment."
+        };
+        lines.push(Line::styled(none, DIM));
         lines.push(Line::raw(""));
     }
     for (title, key) in [
+        ("Questions for you", "questions_for_you"),
         ("Check yourself", "check_yourself"),
         ("Ask the author", "ask_author"),
         ("Nits", "nits"),
@@ -692,7 +712,8 @@ fn draft(
     (Text::from(lines), Some(row.findings.len()), at)
 }
 
-fn finding_lines(f: &Finding, selected: bool, width: usize, app: &App) -> Vec<Line<'static>> {
+/// A finding, or with `reply`, a reply on your own PR (its decision is in `severity`).
+fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &App) -> Vec<Line<'static>> {
     let mut lines = vec![];
     let check = if f.sent_at.is_some() {
         "[sent]"
@@ -707,9 +728,15 @@ fn finding_lines(f: &Finding, selected: bool, width: usize, app: &App) -> Vec<Li
         format!("{}:{}", f.path, f.line)
     };
     let sev = match f.severity.as_str() {
-        "critical" | "bug" => Style::new().fg(Color::Red),
-        "question" => Style::new().fg(Color::Magenta),
+        "critical" | "bug" | "disagree" => Style::new().fg(Color::Red),
+        "question" | "answer" => Style::new().fg(Color::Magenta),
+        "agree" | "done" => Style::new().fg(Color::Green),
         _ => Style::new().fg(Color::Yellow),
+    };
+    let tag = if reply {
+        format!("{}  ", f.severity)
+    } else {
+        format!("{} · {} · {}%  ", f.severity, f.label, f.confidence)
     };
     let base = if selected {
         Style::new().bg(Color::Indexed(236))
@@ -724,7 +751,7 @@ fn finding_lines(f: &Finding, selected: bool, width: usize, app: &App) -> Vec<Li
                 if f.post { Style::new().fg(Color::Green) } else { DIM },
             ),
             Span::styled(format!("{}. ", f.n), base.bold()),
-            Span::styled(format!("{} · {} · {}%  ", f.severity, f.label, f.confidence), sev),
+            Span::styled(tag, sev),
             Span::styled(place, Style::new().fg(Color::Cyan)),
         ])
         .style(base),
@@ -738,13 +765,32 @@ fn finding_lines(f: &Finding, selected: bool, width: usize, app: &App) -> Vec<Li
     if selected {
         pad(&f.detail, Style::new().fg(Color::Gray), &mut lines);
     }
-    let label = if f.edited.is_some() {
-        "Comment (edited):"
-    } else {
-        "Comment:"
+    let label = match (reply, f.edited.is_some()) {
+        (true, false) => "Reply:",
+        (true, true) => "Reply (edited):",
+        (false, false) => "Comment:",
+        (false, true) => "Comment (edited):",
     };
     lines.push(Line::styled(format!("      {label}"), Style::new().fg(Color::Yellow)));
     pad(f.body(), Style::new(), &mut lines);
+    if let (true, Some(patch)) = (selected, &f.patch) {
+        lines.push(Line::styled(
+            "      Patch (not applied):",
+            Style::new().fg(Color::Yellow),
+        ));
+        for l in patch.lines() {
+            let style = match l.chars().next() {
+                Some('+') => Style::new().fg(Color::Green),
+                Some('-') => Style::new().fg(Color::Red),
+                Some('@') => Style::new().fg(Color::Cyan),
+                _ => DIM,
+            };
+            lines.push(Line::styled(
+                format!("      {}", truncate(l, width.saturating_sub(6))),
+                style,
+            ));
+        }
+    }
     if let Some(r) = &f.reason {
         lines.push(Line::styled(format!("      skipped: {r}"), DIM));
     }
@@ -766,7 +812,7 @@ fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option
     let text = row
         .draft_job()
         .and_then(|j| j.output.as_ref())
-        .and_then(|o| o["explanation"].as_str().map(String::from))
+        .and_then(|o| o["explanation"].as_str().or(o["summary"].as_str()).map(String::from))
         .unwrap_or_else(|| "No draft yet. a asks the agent for one.".into());
     let lines: Vec<Line> = wrap_lines(&text, width)
         .into_iter()

@@ -626,7 +626,8 @@ impl App {
             self.message = Some("the agent is already on it".into());
             return Ok(());
         }
-        let (job_id, kind) = jobs::enqueue(&self.conn, &row.task, row.facts.my_review_at.is_some())?;
+        let kind = row.facts.job_kind();
+        let job_id = jobs::enqueue(&self.conn, &row.task, kind)?;
         jobs::spawn(job_id)?;
         self.message = Some(format!("drafting a {kind}; the status changes when it's ready"));
         self.reload()

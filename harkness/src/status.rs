@@ -233,9 +233,22 @@ impl Facts {
         }
     }
 
-    /// The latest job, unless a newer request or your own submitted review has superseded it.
+    /// What the agent drafts here: replies on your own PR, else a review.
+    pub fn job_kind(&self) -> &'static str {
+        match self.role {
+            Role::Author => "reply",
+            _ if self.my_review_at.is_some() => "re-review",
+            _ => "review",
+        }
+    }
+
+    /// The latest job, unless a newer request or your own submitted review has superseded it. On
+    /// your PR, a newer comment from someone else does too: the replies don't answer it.
     fn current_job(&self) -> Option<&JobFacts> {
-        let since = self.request_at.max(self.my_review_at);
+        let mut since = self.request_at.max(self.my_review_at);
+        if self.role == Role::Author {
+            since = since.max(self.others.iter().max().copied());
+        }
         self.job
             .as_ref()
             .filter(|j| since.is_none_or(|s| j.created_at.is_some_and(|c| c >= s)))
