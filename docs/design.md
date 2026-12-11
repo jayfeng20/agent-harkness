@@ -16,8 +16,8 @@ user's explicit yes.
 | Piece | What it is | Status |
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
-| `harnesses/pr-review/` skills | `/review-pr`, `/respond-to-review`, later `/learn-rules` | `/review-pr`, `/respond-to-review` done |
-| `harkness/` | One Rust binary: TUI, background watcher, CLI | TUI, drafts, sending, auto-run and service done (M4, M7) |
+| `harnesses/pr-review/` skills | `/review-pr`, `/respond-to-review`, `/learn-rules` | done |
+| `harkness/` | One Rust binary: TUI, background watcher, CLI | done (M2–M7) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
@@ -194,11 +194,14 @@ timeout_minutes = 30
 - Rules have layers: universal (`review-rules.md`, public), then personal rules per repo
   (`~/.config/agent-harkness/rules/<owner>/<repo>.md`, private), then the repo's own `REVIEW.md` /
   `AGENTS.md`.
-- `/learn-rules` proposes new rules from repeated rejections; you approve each one. Only
-  `intentional` and `taste` rejections become rules; `wrong` points to a reviewer prompt that
-  needs fixing.
-- Findings that match a rule are shown in a collapsed **Suppressed** section, never silently
+- `/learn-rules` reads `harkness decisions` and proposes new rules from repeated rejections;
+  you approve each one. Only `intentional` and `taste` skips (and comments you deleted on GitHub)
+  become rules, and repeated edits become rules for how comments are written; `wrong` points to a
+  reviewer prompt that needs fixing.
+- Findings a personal rule drops are listed under **Filtered out** with the rule, never silently
   dropped.
+- `harkness stats` (or `:stats` in the TUI) shows what the agent cost and how its findings fared:
+  sent, then kept, edited or deleted; skipped, by reason; by severity and by repo.
 
 ## Privacy
 
@@ -234,5 +237,5 @@ gitignored path.
 | M3 | Run `/review-pr` from the TUI; findings panel; toggle, edit, reason; `S` + `y`; read back | One real PR goes through end to end from the TUI |
 | M4 | Automatic jobs, quiet period, cost caps, `stale`, notifications | A new review request reaches `draft ready` untouched |
 | M5 | `/respond-to-review`: replies and fixes on your PRs; `c` to continue in Claude | Comments on your PR get drafted replies you send as a pending review |
-| M6 | `/learn-rules` and a stats view | |
+| M6 | `/learn-rules` and a stats view | Your rejections turn into rules you approve, and the next review applies them |
 | M7 | Background service via launchd | Drafts are ready when you sit down |

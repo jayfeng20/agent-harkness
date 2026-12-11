@@ -6,7 +6,7 @@ Reviewing other people's PRs, and answering reviews on your own.
 |---|---|---|
 | `review-pr` | Explains a PR, runs reviewer passes, verifies findings, presents a numbered list. Read-only. | ready |
 | `respond-to-review` | Drafts replies to the reviews of your PRs, with fixes as patches. Read-only. | ready |
-| `learn-rules` | Proposes review rules from your accept and reject decisions | planned (M6) |
+| `learn-rules` | Proposes review rules from your decisions on past findings; writes the ones you approve | ready |
 
 ## How `review-pr` works
 
@@ -26,5 +26,15 @@ Reviewing other people's PRs, and answering reviews on your own.
 3. Prints the replies, ready to post as you, and the questions only you can answer. You post
    them and apply the patches yourself; `harkness` can send them as a pending review.
 
+## How `learn-rules` works
+
+1. Reads your decisions on past findings with `harkness decisions`: sent and then kept, edited
+   or deleted on GitHub, or skipped as wrong, intentional, not now or taste.
+2. Groups repeated `intentional` and `taste` skips (and deletions) into precise rules, and
+   repeated edits into rules for how comments are written. `wrong` skips point at a reviewer
+   prompt that needs fixing, so they're reported instead.
+3. Writes the rules you approve to `~/.config/agent-harkness/rules/<owner>/<repo>.md`, which
+   `review-pr` applies, listing what each rule filtered out.
+
 `review-rules.md` holds the universal rules every review follows. Personal rules, kept outside
-this repo, will layer on top (see `docs/design.md`).
+this repo, layer on top (see `docs/design.md`).
