@@ -1,0 +1,66 @@
+# prq
+
+Your PR work in one terminal queue: review requests, replies on your own PRs, failing CI. It
+runs the `pr-review` skills in the background with Claude Code, so drafts are waiting when you
+look, and nothing reaches GitHub until you confirm. It reads GitHub through `gh`, so it works with
+every host you've run `gh auth login` for.
+
+From the repo root, after `./install.sh` has linked the skills:
+
+```bash
+cargo install --path harnesses/pr-review/prq  # needs Rust; puts `prq` on your PATH
+prq                                           # open the queue; ? shows the keys
+prq sync                                      # fetch once and print the queue
+prq add <PR url>                              # add any PR to review
+prq review <PR url>                           # draft a review now and print it (replies, on your own PR)
+prq send <PR url>                             # send the checked draft comments, after you answer y
+prq service install                           # draft new review requests in the background (macOS)
+prq stats                                     # what the agent cost and how its findings fared
+```
+
+In the queue, `a` asks the agent for a draft and `Enter` shows it. On your own PRs the draft is
+replies to your reviewers, with fixes as patches you apply yourself. Check, edit or skip each
+comment, then `S` sends the checked ones as a pending review once you answer `y`. Only you can
+see a pending review; submit it on GitHub.
+
+New review requests are drafted automatically while the queue is open, or all the time once
+`prq service install` has set up the background watcher (`prq service status` and
+`uninstall` manage it; `prq watch` runs the same loop in the foreground). Only requests that
+arrive after prq first watched are drafted; `a` drafts older ones.
+
+Settings go in `~/.config/prq/config.toml`; every key is optional:
+
+```toml
+hosts = ["github.com"]
+poll_seconds = 60
+title_max = 48              # longer titles are cut in the list
+snooze_hours = 4
+ignore_authors = []         # besides bots, whose activity never counts as new
+notify = true               # desktop notification when a draft is ready
+
+[auto_run]
+review_requested = true
+re_review_requested = true
+team_review_requested = false
+comments_on_my_pr = true    # draft replies when others comment on your PR
+redraft_stale = true        # draft again after new commits, if you haven't sent the draft
+
+[[skip]]                    # never drafted automatically (`a` still works); repo, author or both
+repo = "org/huge-monorepo"
+
+[engine]
+command = "claude"
+model = "claude-opus-5-5"
+use_api_key = false         # jobs use Claude Code's own login; ANTHROPIC_API_KEY is removed
+timeout_minutes = 30
+
+[limits]
+max_cost_per_run_usd = 10
+max_cost_per_day_usd = 20   # automatic runs stop for the day after this
+max_parallel_jobs = 2
+wait_for_quiet_minutes = 5  # let a burst of pushes or comments settle first
+max_changed_lines = 1500    # bigger PRs are only drafted when you press a
+
+[clones]                    # review in clones you have; others are cloned under the data folder
+"org/repo" = "~/code/repo"
+```

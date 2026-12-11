@@ -8,6 +8,9 @@ Reviewing other people's PRs, and answering reviews on your own.
 | `respond-to-review` | Drafts replies to the reviews of your PRs, with fixes as patches. Read-only. | ready |
 | `learn-rules` | Proposes review rules from your decisions on past findings; writes the ones you approve | ready |
 
+The skills work on their own in Claude Code or Codex. [`prq/`](prq/README.md) is a terminal queue
+that runs them in the background as PRs come in, and sends only what you approve.
+
 ## How `review-pr` works
 
 1. Reads the PR, its discussion, CI, and the repo's own rules.
@@ -24,16 +27,16 @@ Reviewing other people's PRs, and answering reviews on your own.
 2. Checks each against the code at the PR's head and decides: agree (with a patch), done
    (fixed in a later commit), disagree (with the evidence), answer (a question), or ask you.
 3. Prints the replies, ready to post as you, and the questions only you can answer. You post
-   them and apply the patches yourself; `harkness` can send them as a pending review.
+   them and apply the patches yourself; `prq` can send them as a pending review.
 
 ## How `learn-rules` works
 
-1. Reads your decisions on past findings with `harkness decisions`: sent and then kept, edited
+1. Reads your decisions on past findings with `prq decisions`: sent and then kept, edited
    or deleted on GitHub, or skipped as wrong, intentional, not now or taste.
 2. Groups repeated `intentional` and `taste` skips (and deletions) into precise rules, and
    repeated edits into rules for how comments are written. `wrong` skips point at a reviewer
    prompt that needs fixing, so they're reported instead.
-3. Writes the rules you approve to `~/.config/agent-harkness/rules/<owner>/<repo>.md`, which
+3. Writes the rules you approve to `~/.config/prq/rules/<owner>/<repo>.md`, which
    `review-pr` applies, listing what each rule filtered out.
 
 `review-rules.md` holds the universal rules every review follows. Personal rules, kept outside

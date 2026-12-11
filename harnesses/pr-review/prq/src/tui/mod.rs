@@ -213,7 +213,7 @@ fn spawn_sync(cfg: Config, info: Arc<Mutex<SyncInfo>>) -> Sender<()> {
                 return;
             }
         };
-        // Hold the watch lock for as long as the TUI runs, unless `harkness watch` already does.
+        // Hold the watch lock for as long as the TUI runs, unless `prq watch` already does.
         let lock = watch::try_lock().ok().flatten();
         info.lock().unwrap().auto_run = lock.is_some();
         loop {

@@ -1,5 +1,5 @@
 //! How the agent's drafts fared and what they cost, from the local database: `decisions` is what
-//! `/learn-rules` reads, and `report` is `harkness stats` and `:stats`.
+//! `/learn-rules` reads, and `report` is `prq stats` and `:stats`.
 
 use std::collections::{BTreeMap, HashMap};
 

@@ -20,7 +20,7 @@ pub enum Role {
     Author,
     /// You commented or were mentioned.
     Involved,
-    /// You added it by hand (`harkness add`).
+    /// You added it by hand (`prq add`).
     Added,
 }
 

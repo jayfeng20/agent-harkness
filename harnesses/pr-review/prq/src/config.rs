@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// `~/.config/agent-harkness/config.toml`. Every field is optional.
+/// `~/.config/prq/config.toml`. Every field is optional.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -27,7 +27,7 @@ pub struct Config {
     pub clones: BTreeMap<String, String>,
 }
 
-/// Which events start a draft without you asking. Only requests that arrive after harkness first
+/// Which events start a draft without you asking. Only requests that arrive after prq first
 /// watched count, so the first start doesn't draft every old request at once.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -154,18 +154,18 @@ pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
-        .join("agent-harkness")
+        .join("prq")
 }
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/share"))
-        .join("agent-harkness")
+        .join("prq")
 }
 
 pub fn db_path() -> PathBuf {
-    data_dir().join("harkness.db")
+    data_dir().join("prq.db")
 }
 
 #[cfg(test)]
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn readme_example_parses() {
-        let readme = include_str!("../../README.md");
+        let readme = include_str!("../README.md");
         let start = readme.find("```toml\nhosts").expect("README config example") + "```toml\n".len();
         let example = &readme[start..start + readme[start..].find("```").unwrap()];
         let c: Config = toml::from_str(example).unwrap();

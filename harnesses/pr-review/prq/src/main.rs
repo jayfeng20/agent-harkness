@@ -25,7 +25,7 @@ use crate::util::{ago, now, truncate};
 
 /// Your PR work in one terminal queue. Run without a command to open it.
 #[derive(Parser)]
-#[command(name = "harkness", version)]
+#[command(name = "prq", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -57,7 +57,7 @@ enum Cmd {
     },
     /// Sync and start automatic drafts every poll_seconds, in the foreground
     Watch,
-    /// Run `harkness watch` in the background at login (macOS launchd)
+    /// Run `prq watch` in the background at login (macOS launchd)
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -69,7 +69,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ServiceAction {
-    /// Install and start it (again, after updating harkness)
+    /// Install and start it (again, after updating prq)
     Install,
     /// Stop and remove it
     Uninstall,
@@ -153,9 +153,9 @@ fn main() -> Result<()> {
         Cmd::Send { url } => {
             let (host, repo, number) = github::parse_pr_url(&url).context("expected a PR URL")?;
             let task =
-                db::task_by_key(&conn, &host, &repo, number)?.context("not in the queue; run harkness review first")?;
+                db::task_by_key(&conn, &host, &repo, number)?.context("not in the queue; run prq review first")?;
             let row = load_row(&conn, &cfg, task.id)?;
-            let job = row.draft_job().context("no draft yet; run harkness review first")?;
+            let job = row.draft_job().context("no draft yet; run prq review first")?;
             let checked = send::pending(&conn, job)?;
             if checked.is_empty() {
                 bail!("nothing is checked to send");

@@ -65,7 +65,7 @@ apologies, no restating the comment.
 accepts: `--- a/<path>` / `+++ b/<path>` headers, hunks with exact context lines copied from
 `git show <head>:<path>`. Keep it to what the comment asks; don't refactor around it. If the fix
 is too large or unclear to write well, leave the patch empty and say so in the reply. Don't try
-to apply or dry-run a patch: when harkness runs you, it checks each one; otherwise say the patch
+to apply or dry-run a patch: when prq runs you, it checks each one; otherwise say the patch
 is unchecked.
 
 ## 4. Present
@@ -78,6 +78,6 @@ Print, in this order:
 3. **Questions for you**: the judgment calls, each with the options as you see them.
 4. One line saying that nothing was posted and no files were changed.
 
-When the caller asks for structured output (as `harkness` does), put the same content in its
+When the caller asks for structured output (as `prq` does), put the same content in its
 fields: `summary` is the paragraph from item 1 alone, and `comment_id` is the `id` of the comment
 you're answering, from the comments file.

@@ -2,7 +2,7 @@
 name: learn-rules
 description: Propose personal review rules from how you've treated the agent's review findings (skipped as intentional or taste, deleted on GitHub, edited), and write the ones you approve to your private rules file for that repo, which /review-pr applies. Also reports findings you marked wrong as problems in the reviewer prompts. Use when the user asks to learn, update or tune their review rules, or why reviews keep flagging the same things.
 argument-hint: [owner/repo]
-allowed-tools: Read, Bash(harkness decisions), Bash(harkness decisions *)
+allowed-tools: Read, Bash(prq decisions), Bash(prq decisions *)
 ---
 
 # Learn review rules
@@ -25,7 +25,7 @@ reviews stop raising what they've already rejected. The user approves every rule
 The input is a repo, `owner/repo`, or nothing for every repo: $ARGUMENTS.
 
 ```bash
-harkness decisions --repo <owner/repo>   # or: harkness decisions
+prq decisions --repo <owner/repo>   # or: prq decisions
 ```
 
 Each entry is one finding a past review drafted, with what the user did with it:
@@ -38,10 +38,10 @@ Each entry is one finding a past review drafted, with what the user did with it:
 | `your_edit` | the user's rewrite of the comment before sending, if any |
 
 Run it on its own, not chained with other commands: it's the only command this skill may run
-without asking. If `harkness` isn't installed or there are no decisions, say so and stop.
+without asking. If `prq` isn't installed or there are no decisions, say so and stop.
 
 Then read the current rules with Read, so you don't propose one that exists:
-`${XDG_CONFIG_HOME:-~/.config}/agent-harkness/rules/<owner>/<repo>.md` (may not exist yet), and
+`${XDG_CONFIG_HOME:-~/.config}/prq/rules/<owner>/<repo>.md` (may not exist yet), and
 `review-rules.md` in the `review-pr` skill's folder, which every review already follows.
 
 ## 2. Find the patterns
@@ -77,7 +77,7 @@ Ask which rules to keep, and whether to change any wording. Wait for the answer.
 
 ## 4. Write what's approved
 
-Append the approved rules to `${XDG_CONFIG_HOME:-~/.config}/agent-harkness/rules/<owner>/<repo>.md`,
+Append the approved rules to `${XDG_CONFIG_HOME:-~/.config}/prq/rules/<owner>/<repo>.md`,
 creating it if needed, in this shape:
 
 ```markdown

@@ -9,7 +9,7 @@ without the user's explicit yes.
   and `~/.codex/AGENTS.md`. It's public: rules with private details go in `~/.claude/rules/`.
 - `harnesses/<name>/`: one harness per folder. Skills live in `skills/<skill>/SKILL.md` (Agent
   Skills format) and are linked to `~/.claude/skills/` and `~/.agents/skills/`.
-- `harkness/`: the Rust TUI and watcher. Check changes with `cargo test` and
+- `harnesses/pr-review/prq/`: the Rust TUI and watcher. Check changes with `cargo test` and
   `cargo clippy --all-targets`; try them in tmux against a throwaway `XDG_DATA_HOME`.
 - `docs/design.md`: decisions, UX and milestones. Update it when a decision changes.
 - `install.sh`: links everything. `--dry-run` shows what it would do.
@@ -18,7 +18,7 @@ without the user's explicit yes.
 
 - This repo is public and holds no personal or work data: no code, repo names, hostnames,
   people, review data, or rules learned from real PRs. App data and memory live on the machine
-  (`~/.local/share/agent-harkness/`, `~/.config/agent-harkness/`). If a tool ever has to write
+  (`~/.local/share/prq/`, `~/.config/prq/`). If a tool ever has to write
   data inside the repo, put it under a path listed in `.gitignore`.
 - Everything must work in Claude Code and Codex. Rely only on what both support: `AGENTS.md`,
   `SKILL.md` with `name` and `description`, and shell commands. Claude-only extras (such as
