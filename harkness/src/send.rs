@@ -202,11 +202,18 @@ fn quoted(f: &Finding, items: &[Item]) -> String {
 
 /// Sends replies on your own PR as one pending review: GitHub's REST API can't put a reply to a
 /// thread into a pending review, so this uses GraphQL. Each reply is recorded as soon as it's on
-/// GitHub, so if one fails the rest can be sent again without duplicates.
+/// GitHub. If one fails, discard or submit the pending review, then send the rest: the ones
+/// already sent aren't sent twice.
 fn send_replies(conn: &Connection, task: &Task, job: &Job, findings: Vec<Finding>) -> Result<usize> {
     let items = db::items(conn)?.remove(&task.id).unwrap_or_default();
-    let (threaded, general): (Vec<Finding>, Vec<Finding>) =
-        findings.into_iter().partition(|f| thread_of(f, &items).is_some());
+    let mut threaded = vec![];
+    let mut general = vec![];
+    for f in findings {
+        match thread_of(&f, &items) {
+            Some(t) => threaded.push((f, t)),
+            None => general.push(f),
+        }
+    }
     let body: Vec<String> = general.iter().map(|f| quoted(f, &items)).collect();
     let host = &task.pr.host;
     let data = github::mutate(
@@ -228,14 +235,18 @@ fn send_replies(conn: &Connection, task: &Task, job: &Job, findings: Vec<Finding
         db::update_finding(conn, &f)?;
         sent += 1;
     }
-    for mut f in threaded {
-        let thread = thread_of(&f, &items).unwrap_or_default();
+    for (mut f, thread) in threaded {
         let reply = github::mutate(
             host,
             ADD_REPLY,
             json!({ "review": node_id, "thread": thread, "body": f.body() }),
         )
-        .with_context(|| format!("sent {sent}, then reply {} failed", f.n))?;
+        .with_context(|| {
+            format!(
+                "sent {sent}, then reply {} failed; discard or submit the pending review on GitHub, then send the rest",
+                f.n
+            )
+        })?;
         f.sent_review_id = Some(review_id);
         f.sent_comment_id = reply["addPullRequestReviewThreadReply"]["comment"]["databaseId"].as_i64();
         f.sent_at = Some(at.clone());

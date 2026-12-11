@@ -597,14 +597,19 @@ pub fn reap_orphans(conn: &Connection, jobs: &[Job]) -> Result<()> {
         if alive {
             continue;
         }
-        if let Some(clone) = &job.clone_dir {
-            drop(Checkout {
-                clone: clone.into(),
-                dir: job_dir(job.id).join("tree"),
-            });
-        }
+        // The checkout outlives its runner, so reply patches can still be checked in it.
+        let tree = job.clone_dir.as_ref().map(|clone| Checkout {
+            clone: clone.into(),
+            dir: job_dir(job.id).join("tree"),
+        });
         let mut j = job.clone();
-        if let Err(e) = finish(conn, &mut j, None) {
+        let result = finish(
+            conn,
+            &mut j,
+            tree.as_ref().map(|t| t.dir.as_path()).filter(|d| d.exists()),
+        );
+        drop(tree);
+        if let Err(e) = result {
             j.status = "failed".into();
             j.error = Some(format!("interrupted: {e:#}"));
             db::job_finished(conn, &j, &fmt_ts(now()))?;

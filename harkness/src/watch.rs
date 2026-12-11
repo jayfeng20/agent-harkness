@@ -53,11 +53,7 @@ pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
     if queue::spent_today(rows, now) >= cfg.limits.max_cost_per_day_usd {
         return vec![];
     }
-    let busy = rows
-        .iter()
-        .flat_map(|r| &r.jobs)
-        .filter(|j| j.status == "queued" || j.status == "running")
-        .count();
+    let busy = rows.iter().flat_map(|r| &r.jobs).filter(|j| j.active()).count();
     let quiet = chrono::Duration::minutes(cfg.limits.wait_for_quiet_minutes);
     rows.iter()
         .filter(|r| wanted(r, cfg, since))
@@ -74,14 +70,18 @@ fn wanted(r: &Row, cfg: &Config, since: Ts) -> bool {
     let f = &r.facts;
     let a = &cfg.auto_run;
     let after_start = |t: Option<Ts>| t.is_some_and(|t| t >= since);
-    if r.jobs.iter().any(|j| j.status == "queued" || j.status == "running") {
+    if r.jobs.iter().any(|j| j.active()) {
         return false;
     }
     match (r.status, f.role) {
-        // Reviewers' statuses already say `skipped`; on your PR the count of new comments says more.
-        (Status::NewComments(_), Role::Author) => {
-            a.comments_on_my_pr && after_start(f.others.iter().max().copied()) && skip_reason(&r.task.pr, cfg).is_none()
-        }
+        // On your PR the trigger is an unanswered comment, not the `new comments` status: that
+        // clears when you look, and a glance during the quiet period would cancel the draft. The
+        // statuses listed are the ones with no draft or pending review in the way. Reviewers'
+        // statuses already say `skipped`; here the count of new comments says more.
+        (
+            Status::NewComments(_) | Status::CiFailed | Status::ChangesRequested | Status::Approved | Status::Waiting,
+            Role::Author,
+        ) => a.comments_on_my_pr && after_start(f.unanswered()) && skip_reason(&r.task.pr, cfg).is_none(),
         _ if !after_start(f.request_at) => false,
         (Status::New, Role::Reviewer) => a.review_requested,
         (Status::ReReview, Role::Reviewer) => a.re_review_requested,
@@ -178,6 +178,11 @@ pub fn notify_job(conn: &Connection, job_id: i64) {
         return;
     };
     let body = match (job.status.as_str(), &job.output) {
+        ("done", Some(out)) if job.kind == "reply" => format!(
+            "Replies ready: {} · {} to send",
+            task.key(),
+            out["replies"].as_array().map(|r| r.len()).unwrap_or(0)
+        ),
         ("done", Some(out)) => format!(
             "Draft ready: {} · {} · {} comments",
             task.key(),
@@ -383,6 +388,28 @@ mod tests {
             "a newer comment supersedes the replies"
         );
         assert_eq!(due_now(r).len(), 1);
+
+        let unseen = mine(vec![], &["04T00:00"]);
+        let mut task = unseen.task.clone();
+        task.seen_at = Some(at("04T00:01"));
+        let glanced = Row::new(
+            task,
+            unseen.items.clone(),
+            vec![],
+            vec![],
+            ME.into(),
+            &cfg,
+            ts(&at("10T00:00")).unwrap(),
+        );
+        assert_eq!(glanced.status, Status::Waiting);
+        assert_eq!(due_now(glanced).len(), 1, "looking at a comment doesn't answer it");
+        let quiet = mine(vec![], &[]);
+        assert_eq!(
+            quiet.facts.job_kind(),
+            "review",
+            "a on your PR with nothing to answer self-reviews"
+        );
+        assert!(due_now(quiet).is_empty());
     }
 
     #[test]

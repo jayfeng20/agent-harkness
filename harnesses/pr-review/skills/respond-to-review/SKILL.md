@@ -42,9 +42,8 @@ gh pr view <PR> --json number,title,url,state,author,baseRefName,headRefOid,body
   its thread, and whether the thread is resolved. Otherwise read `gh pr view <PR> --comments` and
   `gh api --paginate repos/<owner>/<repo>/pulls/<number>/comments`.
 - An open point is a comment or review by **someone else** that isn't resolved and that the author
-  hasn't already answered after it. Skip bots, approvals without text, and points the author's
-  later commits clearly addressed (check `git log <base>..<head>` and the code); for those, a short
-  "Done in <sha>." reply is enough.
+  hasn't already answered after it. Skip bots and approvals without text. Points the author's
+  later commits clearly addressed (check `git log <base>..<head>` and the code) are `done`.
 
 ## 3. Work through each point
 
@@ -66,7 +65,8 @@ apologies, no restating the comment.
 accepts: `--- a/<path>` / `+++ b/<path>` headers, hunks with exact context lines copied from
 `git show <head>:<path>`. Keep it to what the comment asks; don't refactor around it. If the fix
 is too large or unclear to write well, leave the patch empty and say so in the reply. Don't try
-to apply or dry-run a patch: you can't here, and the caller checks it.
+to apply or dry-run a patch: when harkness runs you, it checks each one; otherwise say the patch
+is unchecked.
 
 ## 4. Present
 

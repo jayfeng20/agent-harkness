@@ -1,6 +1,6 @@
 # pr-review
 
-Reviewing other people's PRs, and later answering reviews on your own.
+Reviewing other people's PRs, and answering reviews on your own.
 
 | Skill | Does | Status |
 |---|---|---|

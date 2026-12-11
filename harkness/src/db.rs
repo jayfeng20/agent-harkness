@@ -539,6 +539,13 @@ pub struct Finding {
     pub patch: Option<String>,
 }
 
+impl Job {
+    /// Queued or running.
+    pub fn active(&self) -> bool {
+        self.status == "queued" || self.status == "running"
+    }
+}
+
 impl Finding {
     /// The text that gets posted: your edit if you made one.
     pub fn body(&self) -> &str {

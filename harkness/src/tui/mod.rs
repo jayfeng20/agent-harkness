@@ -619,10 +619,7 @@ impl App {
 
     fn start_job(&mut self) -> Result<()> {
         let Some(row) = self.current() else { return Ok(()) };
-        if row
-            .latest_job()
-            .is_some_and(|j| j.status == "queued" || j.status == "running")
-        {
+        if row.latest_job().is_some_and(|j| j.active()) {
             self.message = Some("the agent is already on it".into());
             return Ok(());
         }

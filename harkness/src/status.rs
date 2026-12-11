@@ -233,10 +233,11 @@ impl Facts {
         }
     }
 
-    /// What the agent drafts here: replies on your own PR, else a review.
+    /// What the agent drafts here: replies on your own PR when someone's waiting for an answer,
+    /// else a review (of your own PR too, if you ask for one).
     pub fn job_kind(&self) -> &'static str {
         match self.role {
-            Role::Author => "reply",
+            Role::Author if self.unanswered().is_some() => "reply",
             _ if self.my_review_at.is_some() => "re-review",
             _ => "review",
         }
@@ -244,7 +245,7 @@ impl Facts {
 
     /// The latest job, unless a newer request or your own submitted review has superseded it. On
     /// your PR, a newer comment from someone else does too: the replies don't answer it.
-    fn current_job(&self) -> Option<&JobFacts> {
+    pub fn current_job(&self) -> Option<&JobFacts> {
         let mut since = self.request_at.max(self.my_review_at);
         if self.role == Role::Author {
             since = since.max(self.others.iter().max().copied());
@@ -283,6 +284,13 @@ impl Facts {
             _ => self.my_last_activity,
         };
         spoke.max(self.seen_at)
+    }
+
+    /// The latest comment from someone else since you last commented or reviewed. Unlike
+    /// `unseen`, looking at the PR doesn't answer it.
+    pub fn unanswered(&self) -> Option<Ts> {
+        let latest = self.others.iter().max().copied()?;
+        (self.my_last_activity.max(self.my_review_at) < Some(latest)).then_some(latest)
     }
 
     /// You've reviewed, commented or looked at least once.

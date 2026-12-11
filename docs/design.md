@@ -161,13 +161,16 @@ timeout_minutes = 30
   outside the diff, which GitHub rejects inline, go in the review body. Sync later reads the
   submitted review back and records each comment as kept, edited or deleted. If you discard the
   pending review instead, its comments become sendable again.
-- **Replies.** On your own PR, `a` runs `/respond-to-review` instead: for each open point from
-  others it decides agree, done, disagree, answer or ask you, and drafts the reply. A fix comes
-  as a patch against the head; harkness checks it with `git apply --check` and saves it in the
-  job folder for you to apply, but never touches your branch. `S` sends the checked replies as
-  one pending review: replies to line comments join their threads (through GraphQL, since the
-  REST API can't add a thread reply to a pending review), and replies to top-level comments go
-  in the review body under a quote. A newer comment from someone else supersedes the draft.
+- **Replies.** On your own PR, when someone is waiting for an answer, `a` runs
+  `/respond-to-review`; otherwise it reviews your PR, which is handy before asking others. For
+  each open point from others, the agent decides agree, done, disagree, answer or ask you, and
+  drafts the reply. A fix comes as a patch against the head; harkness checks it with
+  `git apply --check` and saves it in the job folder for you to apply, but never touches your
+  branch. `S` sends the checked replies as one pending review: replies to line comments join
+  their threads (through GraphQL, since the REST API can't add a thread reply to a pending
+  review), and replies to top-level comments go in the review body under a quote. A newer
+  comment from someone else supersedes the draft. Auto-run counts a comment as waiting until you
+  comment or review, not merely look.
 - **Auth.** Jobs use the agent's own login by default. `harkness` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
   on whatever hosts it's logged into; if a host isn't, `harkness` asks you to run `gh auth login`.
@@ -207,8 +210,11 @@ gitignored path.
 ## Measured
 
 - A review costs about $0.85 and 2 minutes for a 40-line PR, and $2.20 and 7.5 minutes for a
-  2,000-line one, on Opus with the agent's own login. `max_cost_per_run_usd` defaults to 10 so a
-  big review isn't cut off; a run that hits the cap is paid for and returns nothing.
+  2,000-line one, on Opus with the agent's own login. Cost follows how much there is to check,
+  not size alone: a 600-line change across 14 files of logic cost $8.64. `max_cost_per_run_usd`
+  defaults to 10 so a big review isn't cut off; a run that hits the cap is paid for and returns
+  nothing.
+- Replies cost about $0.87 and 3 minutes for two points with patches.
 - `claude -p` reports the cost and the session ID in its result, which the header's daily total
   and the `c` key use.
 
