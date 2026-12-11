@@ -52,6 +52,9 @@ Keep this light; reviewers read what they need.
 - Repo rules: `AGENTS.md`, `CLAUDE.md`, `REVIEW.md` and `CONTRIBUTING.md` at the root and in each
   directory above a changed file; style, testing and known-issues docs; formatter and linter
   configs. List only files that exist.
+- The user's personal rules for this repo, if they have any:
+  `${XDG_CONFIG_HOME:-~/.config}/agent-harkness/rules/<owner>/<repo>.md` (`/learn-rules` writes
+  them). They come after `review-rules.md` and before the repo's own rules.
 
 Print a 3-line orientation (title, author, size, areas touched) so the user sees progress.
 

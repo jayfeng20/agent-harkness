@@ -5,6 +5,7 @@ mod jobs;
 mod queue;
 mod send;
 mod service;
+mod stats;
 mod status;
 mod sync;
 mod tui;
@@ -46,6 +47,14 @@ enum Cmd {
     Review { url: String },
     /// Send a PR's checked draft comments as a pending review, after you confirm
     Send { url: String },
+    /// What the agent cost and how its drafts fared
+    Stats,
+    /// Your decision on every review finding, as JSON (what /learn-rules reads)
+    Decisions {
+        /// Only this repo (owner/name)
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Sync and start automatic drafts every poll_seconds, in the foreground
     Watch,
     /// Run `harkness watch` in the background at login (macOS launchd)
@@ -105,6 +114,17 @@ fn main() -> Result<()> {
             print_list(&conn, &cfg, false)
         }
         Cmd::List { all } => print_list(&conn, &cfg, all),
+        Cmd::Stats => {
+            for (label, value) in stats::report(&conn, now())? {
+                println!("{label:<12} {value}");
+            }
+            Ok(())
+        }
+        Cmd::Decisions { repo } => {
+            let d = stats::decisions(&conn, repo.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&d)?);
+            Ok(())
+        }
         Cmd::Add { url } => {
             sync::add(&conn, &url)?;
             print_list(&conn, &cfg, false)

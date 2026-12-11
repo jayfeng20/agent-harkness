@@ -32,6 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     match app.mode {
         Mode::Help => draw_help(f, app.detail.is_some()),
+        Mode::Stats => draw_stats(f, &app.stats),
         Mode::Confirm => draw_confirm(f, app),
         _ => {}
     }
@@ -1016,6 +1017,34 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
+fn draw_stats(f: &mut Frame, rows: &[(String, String)]) {
+    let width = f.area().width.saturating_sub(4).min(110);
+    let inner = width.saturating_sub(16) as usize;
+    let mut lines: Vec<Line> = vec![];
+    for (label, value) in rows {
+        for (i, l) in wrap_lines(value, inner).into_iter().enumerate() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {:<13}", if i == 0 { label.as_str() } else { "" }),
+                    Style::new().fg(Color::Cyan),
+                ),
+                Span::raw(l),
+            ]));
+        }
+    }
+    let area = centered(f.area(), width, lines.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_style(Style::new().fg(Color::Cyan))
+                .title(Line::from(" Stats ").centered())
+                .title_bottom(Line::from(" any key closes ").centered()),
+        ),
+        area,
+    );
+}
+
 fn draw_help(f: &mut Frame, detail: bool) {
     let rows: &[(&str, &str)] = if detail {
         &[
@@ -1051,6 +1080,7 @@ fn draw_help(f: &mut Frame, detail: bool) {
             ("R", "sync now"),
             ("/", "filter"),
             (":add <url>", "add any PR to review"),
+            (":stats", "what the agent cost and how its drafts fared"),
             (":sync, :q", "sync, quit"),
             ("q", "quit"),
         ]

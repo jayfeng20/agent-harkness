@@ -46,11 +46,14 @@ commands that read, but `git diff`, `git log` and `git show` can also write a fi
 ## Use
 
 ```
-/review-pr 412                 # Claude Code
+/review-pr 412                 # review someone's PR (Claude Code)
 /review-pr https://github.com/org/repo/pull/412 focus on the retry logic
+/respond-to-review 415         # draft replies to the reviews of your own PR
+/learn-rules org/repo          # turn your past rejections into review rules you approve
 ```
 
-In Codex, ask it to use the `review-pr` skill on a PR.
+In Codex, ask it to use the skill by name. Nothing is posted to GitHub; `/learn-rules` writes
+only the rules you approve, to `~/.config/agent-harkness/rules/`.
 
 ## harkness
 
@@ -65,6 +68,7 @@ harkness add <PR url>           # add any PR to review
 harkness review <PR url>        # draft a review now and print it (replies, on your own PR)
 harkness send <PR url>          # send the checked draft comments, after you answer y
 harkness service install        # draft new review requests in the background (macOS)
+harkness stats                  # what the agent cost and how its findings fared
 ```
 
 In the queue, `a` asks the agent for a draft and `Enter` shows it. On your own PRs the draft is

@@ -8,7 +8,7 @@ anything that doesn't survive contact with the code. A short, correct list is th
 - Open the code yourself and check the claim for every `critical`, `bug` and security finding,
   every **Handoff** item, and anything you'll put in **Findings**. Where a finding cites a rule,
   open the rule.
-- Drop findings according to `review-rules.md`.
+- Drop findings according to `review-rules.md` and the user's personal rules.
 - Merge duplicates. When two reviewers found the same thing independently, say so; it's a strong
   signal.
 - Check each **Uncertain** item: promote it if it holds up; otherwise make it a Check yourself or
@@ -47,4 +47,6 @@ passed before".
 **Done well**: at most 2 specific things, each with a `praise:` comment the user could post.
 Skip it if nothing stands out.
 
-**Filtered out**: how many findings you dropped, and the 2–3 most instructive reasons.
+**Filtered out**: how many findings you dropped, and the 2–3 most instructive reasons. Then list
+every finding a personal rule dropped, one line each with the rule, so the user can see what
+their rules hide and loosen one that hides too much.

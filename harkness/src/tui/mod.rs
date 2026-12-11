@@ -18,6 +18,7 @@ use crate::db::{self, Field, Finding};
 use crate::jobs;
 use crate::queue::{self, Row};
 use crate::send;
+use crate::stats;
 use crate::status::{Status, Tab};
 use crate::sync;
 use crate::util::{Ts, fmt_ts, now, ts};
@@ -37,6 +38,8 @@ pub enum Mode {
     Filter,
     Command,
     Help,
+    /// `:stats`; any key closes it.
+    Stats,
     /// Waiting for y or n; nothing else answers.
     Confirm,
     /// Waiting for a rejection reason key.
@@ -126,6 +129,8 @@ pub struct App {
     pub logins: Vec<String>,
     pub synced_at: Option<Ts>,
     pub spent_today: f64,
+    /// What `:stats` shows, computed when opened.
+    pub stats: Vec<(String, String)>,
     pub now: Ts,
     quit: bool,
 }
@@ -158,6 +163,7 @@ pub fn run(cfg: Config) -> Result<()> {
         logins: vec![],
         synced_at: None,
         spent_today: 0.0,
+        stats: vec![],
         now: now(),
         quit: false,
     };
@@ -336,7 +342,7 @@ impl App {
     fn on_key(&mut self, k: KeyEvent) -> Result<()> {
         self.message = None;
         match self.mode {
-            Mode::Help => {
+            Mode::Help | Mode::Stats => {
                 self.mode = Mode::Normal;
                 return Ok(());
             }
@@ -744,8 +750,12 @@ impl App {
                 self.message = Some("added; a asks the agent for a draft".into());
             }
             "help" => self.mode = Mode::Help,
+            "stats" => {
+                self.stats = stats::report(&self.conn, now())?;
+                self.mode = Mode::Stats;
+            }
             "" => {}
-            _ => self.message = Some(format!("unknown command :{name} (try :add <url>, :sync, :q)")),
+            _ => self.message = Some(format!("unknown command :{name} (try :add <url>, :sync, :stats, :q)")),
         }
         Ok(())
     }
