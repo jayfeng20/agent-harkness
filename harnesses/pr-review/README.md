@@ -1,11 +1,11 @@
 # pr-review
 
-Reviewing other people's PRs, and later answering reviews on your own.
+Reviewing other people's PRs, and answering reviews on your own.
 
 | Skill | Does | Status |
 |---|---|---|
 | `review-pr` | Explains a PR, runs reviewer passes, verifies findings, presents a numbered list. Read-only. | ready |
-| `respond-to-review` | Drafts replies and fixes for comments on your PRs | planned (M5) |
+| `respond-to-review` | Drafts replies to the reviews of your PRs, with fixes as patches. Read-only. | ready |
 | `learn-rules` | Proposes review rules from your accept and reject decisions | planned (M6) |
 
 ## How `review-pr` works
@@ -17,6 +17,14 @@ Reviewing other people's PRs, and later answering reviews on your own.
    [`review-rules.md`](skills/review-pr/review-rules.md).
 4. Prints the explanation, a verdict, numbered findings with ready-to-post comments, and what to
    check yourself.
+
+## How `respond-to-review` works
+
+1. Reads your PR and every point others raised that isn't resolved or answered yet.
+2. Checks each against the code at the PR's head and decides: agree (with a patch), done
+   (fixed in a later commit), disagree (with the evidence), answer (a question), or ask you.
+3. Prints the replies, ready to post as you, and the questions only you can answer. You post
+   them and apply the patches yourself; `harkness` can send them as a pending review.
 
 `review-rules.md` holds the universal rules every review follows. Personal rules, kept outside
 this repo, will layer on top (see `docs/design.md`).

@@ -87,7 +87,9 @@ CREATE TABLE IF NOT EXISTS findings (
     sent_comment_id INTEGER,
     sent_body       TEXT,
     sent_at         TEXT,
-    outcome         TEXT
+    outcome         TEXT,
+    reply_to        TEXT,
+    patch           TEXT
 );
 ";
 
@@ -100,7 +102,23 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// Columns added after a table was first created; `CREATE TABLE IF NOT EXISTS` doesn't add them.
+fn migrate(conn: &Connection) -> Result<()> {
+    for (table, column, kind) in [("findings", "reply_to", "TEXT"), ("findings", "patch", "TEXT")] {
+        let has: bool = conn.query_row(
+            &format!("SELECT count(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// What GitHub says about a PR. The rest of `Task` is local state.
@@ -515,6 +533,17 @@ pub struct Finding {
     pub sent_at: Option<String>,
     /// What you did with it on GitHub before submitting: kept | edited | deleted
     pub outcome: Option<String>,
+    /// For a reply on your own PR: the node id of the comment it answers.
+    pub reply_to: Option<String>,
+    /// For a reply: the fix it promises, as a unified diff against the job's head.
+    pub patch: Option<String>,
+}
+
+impl Job {
+    /// Queued or running.
+    pub fn active(&self) -> bool {
+        self.status == "queued" || self.status == "running"
+    }
 }
 
 impl Finding {
@@ -525,7 +554,7 @@ impl Finding {
 }
 
 const FINDING_COLS: &str = "id, job_id, task_id, n, severity, label, confidence, path, line, claim, detail,
-    comment, post, edited, reason, sent_review_id, sent_comment_id, sent_body, sent_at, outcome";
+    comment, post, edited, reason, sent_review_id, sent_comment_id, sent_body, sent_at, outcome, reply_to, patch";
 
 fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
     Ok(Finding {
@@ -549,13 +578,15 @@ fn finding_from_row(r: &rusqlite::Row) -> rusqlite::Result<Finding> {
         sent_body: r.get(17)?,
         sent_at: r.get(18)?,
         outcome: r.get(19)?,
+        reply_to: r.get(20)?,
+        patch: r.get(21)?,
     })
 }
 
 pub fn insert_finding(conn: &Connection, f: &Finding) -> Result<i64> {
     conn.execute(
         "INSERT INTO findings (job_id, task_id, n, severity, label, confidence, path, line, claim, detail,
-            comment, post) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            comment, post, reply_to, patch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             f.job_id,
             f.task_id,
@@ -568,7 +599,9 @@ pub fn insert_finding(conn: &Connection, f: &Finding) -> Result<i64> {
             f.claim,
             f.detail,
             f.comment,
-            f.post
+            f.post,
+            f.reply_to,
+            f.patch
         ],
     )?;
     Ok(conn.last_insert_rowid())

@@ -60,6 +60,21 @@ pub fn graphql(host: &str, query: &str, variables: Value) -> Result<Value> {
     }
 }
 
+/// A GraphQL mutation. A query may return partial data on purpose; a mutation with any error
+/// didn't do what was asked, even though `data` is present.
+pub fn mutate(host: &str, query: &str, variables: Value) -> Result<Value> {
+    let v = api(
+        host,
+        &["graphql"],
+        Some(&json!({ "query": query, "variables": variables })),
+    )?;
+    if let Some(errors) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+        let msgs: Vec<&str> = errors.iter().filter_map(|e| e["message"].as_str()).collect();
+        bail!("GitHub: {}", msgs.join("; "));
+    }
+    Ok(v["data"].clone())
+}
+
 const SEARCH: &str = "query($direct: String!, $any: String!, $mine: String!, $involved: String!, $reviewed: String!) {
   viewer { login }
   direct: search(query: $direct, type: ISSUE, first: 100) { nodes { ... on PullRequest { id } } }
@@ -123,7 +138,7 @@ const PR_FIELDS: &str = "fragment pr on PullRequest {
     id createdAt actor { login __typename } requestedReviewer { __typename ... on User { login } ... on Team { slug } } } } }
   reviews(last: 30) { nodes { id databaseId author { login __typename } state submittedAt createdAt commit { oid } body } }
   comments(last: 50) { nodes { id databaseId author { login __typename } body createdAt } }
-  reviewThreads(last: 50) { nodes { isResolved comments(last: 30) { nodes {
+  reviewThreads(last: 50) { nodes { id isResolved comments(last: 30) { nodes {
     id databaseId author { login __typename } body createdAt path line originalLine
     replyTo { databaseId } pullRequestReview { databaseId } } } } }
 }";
@@ -292,6 +307,7 @@ struct GqlComment {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GqlThread {
+    id: String,
     is_resolved: bool,
     comments: Nodes<GqlThreadComment>,
 }
@@ -392,6 +408,7 @@ fn convert(host: &str, p: GqlPr) -> (Pr, Vec<Item>) {
                 "reply_to": c.reply_to.and_then(|r| r.database_id),
                 "review": review,
                 "resolved": t.is_resolved,
+                "thread": t.id,
             });
             // Comments inside an unsubmitted review are only visible to you; treat them as pending.
             if review.is_some_and(|r| pending_reviews.contains(&r)) {
@@ -458,7 +475,7 @@ mod tests {
                 "createdAt": "2026-01-02T00:00:00Z"}, {"id": "IC_2", "databaseId": 12,
                 "author": {"login": "codecov", "__typename": "Bot"}, "body": "report",
                 "createdAt": "2026-01-02T00:00:00Z"}]},
-            "reviewThreads": {"nodes": [{"isResolved": false, "comments": {"nodes": [{
+            "reviewThreads": {"nodes": [{"id": "PRRT_1", "isResolved": false, "comments": {"nodes": [{
                 "id": "PRRC_1", "databaseId": 11, "author": {"login": "me"}, "body": "nit",
                 "createdAt": "2026-01-03T00:00:00Z", "path": "a.rs", "line": null, "originalLine": 4,
                 "replyTo": null, "pullRequestReview": {"databaseId": 9}}]}}]}

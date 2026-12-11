@@ -40,11 +40,11 @@ fn matches(s: &Skip, pr: &Pr) -> bool {
         && s.author.as_deref().is_none_or(|a| a == pr.author)
 }
 
-/// A task to draft now, and whether that's a re-review.
+/// A task to draft now, and the kind of job (`Facts::job_kind`).
 #[derive(Debug, PartialEq)]
 pub struct Due {
     pub task_id: i64,
-    pub reviewed_before: bool,
+    pub kind: &'static str,
 }
 
 /// What to draft now, in your order, within the parallel and daily limits. `since` is when
@@ -53,11 +53,7 @@ pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
     if queue::spent_today(rows, now) >= cfg.limits.max_cost_per_day_usd {
         return vec![];
     }
-    let busy = rows
-        .iter()
-        .flat_map(|r| &r.jobs)
-        .filter(|j| j.status == "queued" || j.status == "running")
-        .count();
+    let busy = rows.iter().flat_map(|r| &r.jobs).filter(|j| j.active()).count();
     let quiet = chrono::Duration::minutes(cfg.limits.wait_for_quiet_minutes);
     rows.iter()
         .filter(|r| wanted(r, cfg, since))
@@ -65,7 +61,7 @@ pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
         .take(cfg.limits.max_parallel_jobs.saturating_sub(busy))
         .map(|r| Due {
             task_id: r.task.id,
-            reviewed_before: r.facts.my_review_at.is_some(),
+            kind: r.facts.job_kind(),
         })
         .collect()
 }
@@ -73,10 +69,20 @@ pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
 fn wanted(r: &Row, cfg: &Config, since: Ts) -> bool {
     let f = &r.facts;
     let a = &cfg.auto_run;
-    if f.request_at.is_none_or(|t| t < since) {
+    let after_start = |t: Option<Ts>| t.is_some_and(|t| t >= since);
+    if r.jobs.iter().any(|j| j.active()) {
         return false;
     }
     match (r.status, f.role) {
+        // On your PR the trigger is an unanswered comment, not the `new comments` status: that
+        // clears when you look, and a glance during the quiet period would cancel the draft. The
+        // statuses listed are the ones with no draft or pending review in the way. Reviewers'
+        // statuses already say `skipped`; here the count of new comments says more.
+        (
+            Status::NewComments(_) | Status::CiFailed | Status::ChangesRequested | Status::Approved | Status::Waiting,
+            Role::Author,
+        ) => a.comments_on_my_pr && after_start(f.unanswered()) && skip_reason(&r.task.pr, cfg).is_none(),
+        _ if !after_start(f.request_at) => false,
         (Status::New, Role::Reviewer) => a.review_requested,
         (Status::ReReview, Role::Reviewer) => a.re_review_requested,
         (Status::New | Status::ReReview, Role::Team) => a.team_review_requested,
@@ -101,9 +107,9 @@ pub fn tick(conn: &Connection, cfg: &Config) -> Result<Vec<String>> {
         let Some(row) = rows.iter().find(|r| r.task.id == d.task_id) else {
             continue;
         };
-        let (id, kind) = jobs::enqueue(conn, &row.task, d.reviewed_before)?;
+        let id = jobs::enqueue(conn, &row.task, d.kind)?;
         jobs::spawn(id)?;
-        started.push(format!("{kind} of {} (job {id})", row.task.key()));
+        started.push(format!("{} of {} (job {id})", d.kind, row.task.key()));
     }
     Ok(started)
 }
@@ -172,6 +178,11 @@ pub fn notify_job(conn: &Connection, job_id: i64) {
         return;
     };
     let body = match (job.status.as_str(), &job.output) {
+        ("done", Some(out)) if job.kind == "reply" => format!(
+            "Replies ready: {} · {} to send",
+            task.key(),
+            out["replies"].as_array().map(|r| r.len()).unwrap_or(0)
+        ),
         ("done", Some(out)) => format!(
             "Draft ready: {} · {} · {} comments",
             task.key(),
@@ -317,6 +328,88 @@ mod tests {
             run(&rows, &cfg, "03T00:00").is_empty(),
             "today's spend is over the daily cap"
         );
+    }
+
+    #[test]
+    fn replies_follow_new_comments_on_my_pr() {
+        let cfg = Config::default();
+        let mine = |jobs: Vec<Job>, comments: &[&str]| {
+            let task = Task {
+                id: 1,
+                role: "author".into(),
+                first_seen: at("01T00:00"),
+                pr: Pr {
+                    head_sha: "h1".into(),
+                    author: ME.into(),
+                    updated_at: at("05T00:00"),
+                    ..Pr::default()
+                },
+                ..Task::default()
+            };
+            let items = comments
+                .iter()
+                .map(|c| Item {
+                    gh_id: c.to_string(),
+                    kind: "comment".into(),
+                    author: "bob".into(),
+                    at: at(c),
+                    body: "why?".into(),
+                    ..Item::default()
+                })
+                .collect();
+            Row::new(task, items, jobs, vec![], ME.into(), &cfg, ts(&at("10T00:00")).unwrap())
+        };
+        let due_now = |r: Row| due(&[r], &cfg, ts(&at("10T00:00")).unwrap(), ts(&at("03T00:00")).unwrap());
+        assert!(
+            due_now(mine(vec![], &["02T00:00"])).is_empty(),
+            "before watching started"
+        );
+        assert_eq!(
+            due_now(mine(vec![], &["02T00:00", "04T00:00"])),
+            [Due {
+                task_id: 1,
+                kind: "reply"
+            }]
+        );
+        let replied = Job {
+            id: 1,
+            status: "done".into(),
+            head_sha: "h1".into(),
+            created_at: at("04T01:00"),
+            ..Job::default()
+        };
+        let r = mine(vec![replied.clone()], &["04T00:00"]);
+        assert_eq!(r.status, Status::DraftReady);
+        assert!(due_now(r).is_empty());
+        let r = mine(vec![replied], &["04T00:00", "04T02:00"]);
+        assert_eq!(
+            r.status,
+            Status::NewComments(2),
+            "a newer comment supersedes the replies"
+        );
+        assert_eq!(due_now(r).len(), 1);
+
+        let unseen = mine(vec![], &["04T00:00"]);
+        let mut task = unseen.task.clone();
+        task.seen_at = Some(at("04T00:01"));
+        let glanced = Row::new(
+            task,
+            unseen.items.clone(),
+            vec![],
+            vec![],
+            ME.into(),
+            &cfg,
+            ts(&at("10T00:00")).unwrap(),
+        );
+        assert_eq!(glanced.status, Status::Waiting);
+        assert_eq!(due_now(glanced).len(), 1, "looking at a comment doesn't answer it");
+        let quiet = mine(vec![], &[]);
+        assert_eq!(
+            quiet.facts.job_kind(),
+            "review",
+            "a on your PR with nothing to answer self-reviews"
+        );
+        assert!(due_now(quiet).is_empty());
     }
 
     #[test]

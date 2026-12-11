@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::db::{self, Finding, Item, Job, Task};
 use crate::github;
-use crate::util::{fmt_ts, now};
+use crate::util::{first_line, fmt_ts, now, truncate};
 
 /// New-side line numbers each file's patch touches or shows as context. GitHub only accepts
 /// review comments on these lines.
@@ -99,6 +99,9 @@ pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
     if findings.is_empty() {
         bail!("nothing is checked to send");
     }
+    if job.kind == "reply" {
+        return send_replies(conn, task, job, findings);
+    }
     let ok = commentable(task, &job.head_sha)?;
     let (inline, outside) = split(&findings, &ok);
     let payload = json!({
@@ -107,13 +110,7 @@ pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
         "comments": inline.iter().map(|f| json!({"path": f.path, "line": f.line, "side": "RIGHT", "body": f.body()})).collect::<Vec<_>>(),
     });
     let endpoint = format!("repos/{}/pulls/{}/reviews", task.pr.repo, task.pr.number);
-    let review = github::api(&task.pr.host, &["-X", "POST", &endpoint], Some(&payload)).map_err(|e| {
-        if e.to_string().contains("one pending review") {
-            anyhow::anyhow!("you already have a pending review on this PR; submit or discard it on GitHub first")
-        } else {
-            e
-        }
-    })?;
+    let review = github::api(&task.pr.host, &["-X", "POST", &endpoint], Some(&payload)).map_err(explain)?;
     let review_id = review["id"].as_i64().context("GitHub returned no review id")?;
     let inline_ids: HashSet<i64> = inline.iter().map(|f| f.id).collect();
 
@@ -142,23 +139,122 @@ pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
         }
         db::update_finding(&tx, f)?;
     }
-    // Show `sent` right away instead of after the next sync.
-    let me = db::get_meta(&tx, &format!("login:{}", task.pr.host))?.unwrap_or_default();
-    db::upsert_item(
+    mark_pending(
         &tx,
+        task,
+        job,
+        review["node_id"].as_str().unwrap_or_default(),
+        review_id,
+    )?;
+    tx.commit()?;
+    Ok(findings.len())
+}
+
+fn explain(e: anyhow::Error) -> anyhow::Error {
+    if e.to_string().contains("one pending review") {
+        anyhow::anyhow!("you already have a pending review on this PR; submit or discard it on GitHub first")
+    } else {
+        e
+    }
+}
+
+/// Records your new pending review locally, so the queue shows `sent` before the next sync.
+fn mark_pending(conn: &Connection, task: &Task, job: &Job, node_id: &str, review_id: i64) -> Result<()> {
+    let me = db::get_meta(conn, &format!("login:{}", task.pr.host))?.unwrap_or_default();
+    db::upsert_item(
+        conn,
         task.id,
         &Item {
-            gh_id: review["node_id"].as_str().unwrap_or_default().to_string(),
+            gh_id: node_id.to_string(),
             kind: "review".into(),
             author: me,
-            at,
+            at: fmt_ts(now()),
             ref_id: Some(review_id),
             extra: json!({ "state": "PENDING", "commit": job.head_sha }),
             ..Item::default()
         },
-    )?;
-    tx.commit()?;
-    Ok(findings.len())
+    )
+}
+
+const ADD_REVIEW: &str = "mutation($pr: ID!, $commit: GitObjectID!, $body: String) {
+  addPullRequestReview(input: {pullRequestId: $pr, commitOID: $commit, body: $body}) {
+    pullRequestReview { id databaseId } } }";
+
+const ADD_REPLY: &str = "mutation($review: ID!, $thread: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewId: $review, pullRequestReviewThreadId: $thread, body: $body}) {
+    comment { databaseId } } }";
+
+/// The review thread a reply belongs in, when it answers a comment on a line. Replies to anything
+/// else (a top-level comment, a review's summary) go in the review's body.
+fn thread_of<'a>(f: &Finding, items: &'a [Item]) -> Option<&'a str> {
+    let i = items.iter().find(|i| Some(&i.gh_id) == f.reply_to.as_ref())?;
+    (i.kind == "review_comment").then(|| i.extra_str("thread")).flatten()
+}
+
+/// A reply in the review's body, under a quote of what it answers.
+fn quoted(f: &Finding, items: &[Item]) -> String {
+    let quote = match items.iter().find(|i| Some(&i.gh_id) == f.reply_to.as_ref()) {
+        Some(i) => format!("{}: {}", i.author, first_line(&i.body)),
+        None => f.claim.clone(),
+    };
+    format!("> {}\n\n{}", truncate(&quote, 200), f.body())
+}
+
+/// Sends replies on your own PR as one pending review: GitHub's REST API can't put a reply to a
+/// thread into a pending review, so this uses GraphQL. Each reply is recorded as soon as it's on
+/// GitHub. If one fails, discard or submit the pending review, then send the rest: the ones
+/// already sent aren't sent twice.
+fn send_replies(conn: &Connection, task: &Task, job: &Job, findings: Vec<Finding>) -> Result<usize> {
+    let items = db::items(conn)?.remove(&task.id).unwrap_or_default();
+    let mut threaded = vec![];
+    let mut general = vec![];
+    for f in findings {
+        match thread_of(&f, &items) {
+            Some(t) => threaded.push((f, t)),
+            None => general.push(f),
+        }
+    }
+    let body: Vec<String> = general.iter().map(|f| quoted(f, &items)).collect();
+    let host = &task.pr.host;
+    let data = github::mutate(
+        host,
+        ADD_REVIEW,
+        json!({ "pr": task.pr.node_id, "commit": job.head_sha, "body": body.join("\n\n") }),
+    )
+    .map_err(explain)?;
+    let review = &data["addPullRequestReview"]["pullRequestReview"];
+    let node_id = review["id"].as_str().context("GitHub returned no review id")?;
+    let review_id = review["databaseId"].as_i64().context("GitHub returned no review id")?;
+    mark_pending(conn, task, job, node_id, review_id)?;
+    let at = fmt_ts(now());
+    let mut sent = 0;
+    for (mut f, text) in general.into_iter().zip(body) {
+        f.sent_review_id = Some(review_id);
+        f.sent_at = Some(at.clone());
+        f.sent_body = Some(text);
+        db::update_finding(conn, &f)?;
+        sent += 1;
+    }
+    for (mut f, thread) in threaded {
+        let reply = github::mutate(
+            host,
+            ADD_REPLY,
+            json!({ "review": node_id, "thread": thread, "body": f.body() }),
+        )
+        .with_context(|| {
+            format!(
+                "sent {sent}, then reply {} failed; discard or submit the pending review on GitHub, then send the rest",
+                f.n
+            )
+        })?;
+        f.sent_review_id = Some(review_id);
+        f.sent_comment_id = reply["addPullRequestReviewThreadReply"]["comment"]["databaseId"].as_i64();
+        f.sent_at = Some(at.clone());
+        f.sent_body = Some(f.body().to_string());
+        db::update_finding(conn, &f)?;
+        sent += 1;
+    }
+    Ok(sent)
 }
 
 /// A sent finding's fate once the review is submitted.
@@ -233,6 +329,37 @@ pub fn read_back(conn: &Connection, host: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_go_in_their_thread_or_the_body() {
+        let items = vec![
+            Item {
+                gh_id: "PRRC_1".into(),
+                kind: "review_comment".into(),
+                author: "rev".into(),
+                body: "Why a loop?".into(),
+                extra: json!({"thread": "PRRT_9"}),
+                ..Item::default()
+            },
+            Item {
+                gh_id: "IC_2".into(),
+                kind: "comment".into(),
+                author: "rev".into(),
+                body: "Needs a test.\nAlso docs.".into(),
+                ..Item::default()
+            },
+        ];
+        let reply = |to: &str| Finding {
+            reply_to: Some(to.into()),
+            claim: "rev: needs a test".into(),
+            comment: "Added one.".into(),
+            ..Finding::default()
+        };
+        assert_eq!(thread_of(&reply("PRRC_1"), &items), Some("PRRT_9"));
+        assert_eq!(thread_of(&reply("IC_2"), &items), None);
+        assert_eq!(quoted(&reply("IC_2"), &items), "> rev: Needs a test.\n\nAdded one.");
+        assert_eq!(quoted(&reply("gone"), &items), "> rev: needs a test\n\nAdded one.");
+    }
 
     #[test]
     fn patch_lines_follow_the_new_side() {

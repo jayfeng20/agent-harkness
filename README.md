@@ -35,6 +35,14 @@ out another branch. Keep the checkout on `main`.
 edits it. Put rules with private or work details in `~/.claude/rules/*.md`, which Claude Code
 also loads.
 
+The skills read PRs, and a PR can carry instructions aimed at the agent. They pre-approve only
+commands that read, but `git diff`, `git log` and `git show` can also write a file with
+`--output`, which a skill can't exclude. Deny it in `~/.claude/settings.json`:
+
+```json
+{ "permissions": { "deny": ["Bash(git * --output*)"] } }
+```
+
 ## Use
 
 ```
@@ -54,12 +62,13 @@ cargo install --path harkness   # needs Rust; puts `harkness` on your PATH
 harkness                        # open the queue; ? shows the keys
 harkness sync                   # fetch once and print the queue
 harkness add <PR url>           # add any PR to review
-harkness review <PR url>        # draft a review with /review-pr now and print it
+harkness review <PR url>        # draft a review now and print it (replies, on your own PR)
 harkness send <PR url>          # send the checked draft comments, after you answer y
 harkness service install        # draft new review requests in the background (macOS)
 ```
 
-In the queue, `a` asks the agent for a draft and `Enter` shows it. Check, edit or skip each
+In the queue, `a` asks the agent for a draft and `Enter` shows it. On your own PRs the draft is
+replies to your reviewers, with fixes as patches you apply yourself. Check, edit or skip each
 comment, then `S` sends the checked ones as a pending review once you answer `y`. Only you can
 see a pending review; submit it on GitHub.
 
@@ -82,6 +91,7 @@ notify = true               # desktop notification when a draft is ready
 review_requested = true
 re_review_requested = true
 team_review_requested = false
+comments_on_my_pr = true    # draft replies when others comment on your PR
 redraft_stale = true        # draft again after new commits, if you haven't sent the draft
 
 [[skip]]                    # never drafted automatically (`a` still works); repo, author or both

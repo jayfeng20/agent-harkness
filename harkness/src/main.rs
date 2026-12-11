@@ -42,7 +42,7 @@ enum Cmd {
     },
     /// Add any PR to review, by URL
     Add { url: String },
-    /// Draft a review of a PR now with /review-pr, and print it
+    /// Draft a review of a PR now with /review-pr, or replies on your own with /respond-to-review
     Review { url: String },
     /// Send a PR's checked draft comments as a pending review, after you confirm
     Send { url: String },
@@ -112,7 +112,8 @@ fn main() -> Result<()> {
         Cmd::Review { url } => {
             let id = sync::add(&conn, &url)?;
             let row = load_row(&conn, &cfg, id)?;
-            let (job_id, kind) = jobs::enqueue(&conn, &row.task, row.facts.my_review_at.is_some())?;
+            let kind = row.facts.job_kind();
+            let job_id = jobs::enqueue(&conn, &row.task, kind)?;
             eprintln!(
                 "Drafting a {kind} of {} (job {job_id}); progress: {}",
                 row.task.key(),
@@ -195,26 +196,42 @@ fn print_draft(row: &Row) {
     }
     let out = job.output.clone().unwrap_or_default();
     let v = &out["verdict"];
-    println!(
-        "\n{} ({}): {}  [${:.2}]",
-        v["kind"].as_str().unwrap_or("?"),
-        v["confidence"],
-        v["why"].as_str().unwrap_or(""),
-        job.cost_usd.unwrap_or(0.0)
-    );
-    for f in &row.findings {
+    let reply = job.kind == "reply";
+    if reply {
         println!(
-            "\n{}. {} · {}  {}:{}\n   {}\n   Comment: {}",
+            "\n{}  [${:.2}]",
+            out["summary"].as_str().unwrap_or(""),
+            job.cost_usd.unwrap_or(0.0)
+        );
+    } else {
+        println!(
+            "\n{} ({}): {}  [${:.2}]",
+            v["kind"].as_str().unwrap_or("?"),
+            v["confidence"],
+            v["why"].as_str().unwrap_or(""),
+            job.cost_usd.unwrap_or(0.0)
+        );
+    }
+    for f in &row.findings {
+        let (tag, label) = if reply {
+            (f.severity.clone(), "Reply")
+        } else {
+            (format!("{} · {}", f.severity, f.label), "Comment")
+        };
+        println!(
+            "\n{}. {tag}  {}:{}\n   {}\n   {label}: {}",
             f.n,
-            f.severity,
-            f.label,
             f.path,
             f.line,
             f.claim,
             f.body()
         );
+        if reply && !f.detail.is_empty() {
+            println!("   {}", f.detail);
+        }
     }
     for (title, key) in [
+        ("Questions for you", "questions_for_you"),
         ("Check yourself", "check_yourself"),
         ("Ask the author", "ask_author"),
         ("Nits", "nits"),

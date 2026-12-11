@@ -1,4 +1,5 @@
-//! Runs the review skill headlessly with Claude Code and stores what it drafted.
+//! Runs the review skills headlessly with Claude Code and stores what they drafted: a review of
+//! someone else's PR (`/review-pr`), or replies to the reviews of yours (`/respond-to-review`).
 //!
 //! A job gets a checkout of the PR and tools that read, and nothing that posts. Sending is a
 //! separate step the user confirms (`send.rs`). The tool list is a guard, not a sandbox: it also
@@ -58,6 +59,33 @@ pub const REVIEW_SCHEMA: &str = r#"{
   "required": ["explanation", "verdict", "findings", "check_yourself", "ask_author", "nits", "done_well", "filtered_out"]
 }"#;
 
+/// What `/respond-to-review` must return; mirrors its "Present" section.
+pub const REPLY_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "summary": {"type": "string", "description": "What the reviewers asked for overall, and how many points you agree with"},
+    "replies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "comment_id": {"type": "string", "description": "The id of the comment answered, from the comments file"},
+          "author": {"type": "string"},
+          "quote": {"type": "string", "description": "The point, quoted briefly"},
+          "path": {"type": "string", "description": "File the point is about, or empty"},
+          "line": {"type": "integer", "description": "Line in the PR's version of the file, or 0"},
+          "decision": {"type": "string", "enum": ["agree", "done", "disagree", "answer", "ask you"]},
+          "reply": {"type": "string", "description": "Ready to post, as the author; empty for ask you"},
+          "patch": {"type": "string", "description": "For agree: a unified diff against <head> that git apply accepts; otherwise empty"}
+        },
+        "required": ["comment_id", "author", "quote", "path", "line", "decision", "reply", "patch"]
+      }
+    },
+    "questions_for_you": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["summary", "replies", "questions_for_you"]
+}"#;
+
 /// Tools that only read. Left out because their options can run programs, write or post:
 /// `git grep` (`-O<cmd>` runs a command, in spellings no pattern can list: `-nOsh`, `--open=`),
 /// `git fetch` (`--upload-pack`), `git remote` (`add`, `set-url`) and `gh api` (`-f` makes it a
@@ -95,14 +123,9 @@ pub fn job_dir(id: i64) -> PathBuf {
     config::data_dir().join("jobs").join(id.to_string())
 }
 
-/// Queues a review of the PR's current head: a re-review if you've reviewed it before. Returns
-/// the job id and its kind.
-pub fn enqueue(conn: &Connection, task: &Task, reviewed_before: bool) -> Result<(i64, &'static str)> {
-    let kind = if reviewed_before { "re-review" } else { "review" };
-    Ok((
-        db::create_job(conn, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))?,
-        kind,
-    ))
+/// Queues a job on the PR's current head. `kind` is review, re-review or reply (`Facts::job_kind`).
+pub fn enqueue(conn: &Connection, task: &Task, kind: &str) -> Result<i64> {
+    db::create_job(conn, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))
 }
 
 /// Runs a queued job in its own process, so it outlives the TUI and the terminal it runs in.
@@ -176,7 +199,7 @@ struct Prepared {
     tree: Checkout,
 }
 
-fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: Option<&str>) -> String {
+fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: Option<&str>, me: &str) -> String {
     let mut notes = vec![
         format!("local clone: {}", p.clone.display()),
         format!(
@@ -193,6 +216,13 @@ fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: 
             dir.join("comments.json").display()
         ),
     ];
+    if job.kind == "reply" {
+        notes.push(format!(
+            "I'm {me}, the PR's author; each comment in the file has its id, its thread and whether \
+             that's resolved"
+        ));
+        return format!("/respond-to-review {} ({})", task.pr.url, notes.join("; "));
+    }
     let rules = rules_path(&task.pr.repo);
     if rules.exists() {
         notes.push(format!(
@@ -307,7 +337,12 @@ fn write_comments(conn: &Connection, task: &Task, dir: &Path) -> Result<()> {
     let comments: Vec<Value> = items
         .iter()
         .filter(|i| matches!(i.kind.as_str(), "comment" | "review_comment" | "review") && !i.body.trim().is_empty())
-        .map(|i| json!({ "author": i.author, "at": i.at, "path": i.path, "line": i.line, "body": i.body }))
+        .map(|i| {
+            json!({
+                "id": i.gh_id, "kind": i.kind, "author": i.author, "at": i.at, "path": i.path, "line": i.line,
+                "body": i.body, "thread": i.extra["thread"], "resolved": i.extra["resolved"],
+            })
+        })
         .collect();
     std::fs::write(dir.join("comments.json"), serde_json::to_string_pretty(&comments)?)?;
     Ok(())
@@ -342,13 +377,20 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
         .filter(|i| i.kind == "review" && i.author == me && i.extra_str("state") != Some("PENDING"))
         .filter_map(|i| i.extra_str("commit").map(String::from))
         .next_back();
-    let prompt = prompt(&task, job, &prepared, &dir, last_review_commit.as_deref());
+    let prompt = prompt(&task, job, &prepared, &dir, last_review_commit.as_deref(), &me);
     std::fs::write(dir.join("prompt.txt"), &prompt)?;
 
     let mut cmd = Command::new(&cfg.engine.command);
     cmd.current_dir(&prepared.clone)
         .args(["-p", &prompt, "--output-format", "stream-json", "--verbose"])
-        .args(["--json-schema", REVIEW_SCHEMA])
+        .args([
+            "--json-schema",
+            if job.kind == "reply" {
+                REPLY_SCHEMA
+            } else {
+                REVIEW_SCHEMA
+            },
+        ])
         .args(["--max-budget-usd", &cfg.limits.max_cost_per_run_usd.to_string()])
         .args(["--model", &cfg.engine.model])
         .args(["--allowedTools", &ALLOWED_TOOLS.join(",")])
@@ -388,7 +430,7 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
     };
-    finish(conn, job).with_context(|| format!("{} {ended}", cfg.engine.command))
+    finish(conn, job, Some(&prepared.tree.dir)).with_context(|| format!("{} {ended}", cfg.engine.command))
 }
 
 /// The agent has written its final answer. Only the end of the file is read: the stream can be
@@ -442,8 +484,9 @@ fn alive(pid: i64) -> bool {
 }
 
 /// Records the result the agent left at the end of `stream.jsonl`. On error, `job` still carries
-/// the cost and session, if the agent got that far.
-fn finish(conn: &Connection, job: &mut Job) -> Result<()> {
+/// the cost and session, if the agent got that far. `tree`, the checkout of the job's head, is
+/// where reply patches are checked; without it they're kept unchecked.
+fn finish(conn: &Connection, job: &mut Job, tree: Option<&Path>) -> Result<()> {
     let dir = job_dir(job.id);
     let stream = std::fs::read_to_string(dir.join("stream.jsonl")).unwrap_or_default();
     let result = stream
@@ -474,6 +517,9 @@ fn finish(conn: &Connection, job: &mut Job) -> Result<()> {
     for (n, f) in output["findings"].as_array().into_iter().flatten().enumerate() {
         db::insert_finding(&tx, &finding_from(f, job, n as i64 + 1))?;
     }
+    for (n, r) in output["replies"].as_array().into_iter().flatten().enumerate() {
+        db::insert_finding(&tx, &reply_from(r, job, n as i64 + 1, tree))?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -497,6 +543,52 @@ fn finding_from(f: &Value, job: &Job, n: i64) -> Finding {
     }
 }
 
+/// A reply is stored as a finding, so checking, editing, sending and reading back work the same:
+/// the decision goes in `severity` and the point it answers in `claim`.
+fn reply_from(r: &Value, job: &Job, n: i64, tree: Option<&Path>) -> Finding {
+    let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+    let patch = Some(s("patch")).filter(|p| !p.trim().is_empty());
+    let detail = match (&patch, tree) {
+        (Some(p), Some(tree)) => match check_patch(tree, n, p) {
+            Ok(file) => format!(
+                "The patch applies to {}: git apply {}",
+                short(&job.head_sha),
+                file.display()
+            ),
+            Err(e) => format!("The patch doesn't apply to {}: {e:#}", short(&job.head_sha)),
+        },
+        _ => String::new(),
+    };
+    Finding {
+        job_id: job.id,
+        task_id: job.task_id,
+        n,
+        severity: s("decision"),
+        path: s("path"),
+        line: r["line"].as_i64().unwrap_or(0),
+        claim: format!("{}: {}", s("author"), s("quote")),
+        detail,
+        comment: s("reply"),
+        post: !s("reply").trim().is_empty() && s("decision") != "ask you",
+        reply_to: Some(s("comment_id")).filter(|c| !c.is_empty()),
+        patch,
+        ..Finding::default()
+    }
+}
+
+/// Checks that `patch` applies to the checkout and saves it in the job folder (the checkout's
+/// parent) for `git apply`. harkness never applies it: your branch is yours to change.
+fn check_patch(tree: &Path, n: i64, patch: &str) -> Result<PathBuf> {
+    let file = tree.parent().unwrap_or(tree).join(format!("patch-{n}.diff"));
+    std::fs::write(&file, patch)?;
+    git(tree, &["apply", "--check", &file.to_string_lossy()])?;
+    Ok(file)
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..7.min(sha.len())]
+}
+
 /// Ends jobs whose runner died (killed, or the machine restarted) so they don't stay "running"
 /// forever. The agent may have finished anyway, so its result is kept if there is one.
 pub fn reap_orphans(conn: &Connection, jobs: &[Job]) -> Result<()> {
@@ -505,14 +597,19 @@ pub fn reap_orphans(conn: &Connection, jobs: &[Job]) -> Result<()> {
         if alive {
             continue;
         }
-        if let Some(clone) = &job.clone_dir {
-            drop(Checkout {
-                clone: clone.into(),
-                dir: job_dir(job.id).join("tree"),
-            });
-        }
+        // The checkout outlives its runner, so reply patches can still be checked in it.
+        let tree = job.clone_dir.as_ref().map(|clone| Checkout {
+            clone: clone.into(),
+            dir: job_dir(job.id).join("tree"),
+        });
         let mut j = job.clone();
-        if let Err(e) = finish(conn, &mut j) {
+        let result = finish(
+            conn,
+            &mut j,
+            tree.as_ref().map(|t| t.dir.as_path()).filter(|d| d.exists()),
+        );
+        drop(tree);
+        if let Err(e) = result {
             j.status = "failed".into();
             j.error = Some(format!("interrupted: {e:#}"));
             db::job_finished(conn, &j, &fmt_ts(now()))?;
@@ -585,6 +682,45 @@ mod tests {
     fn schema_is_valid_json() {
         let v: Value = serde_json::from_str(REVIEW_SCHEMA).unwrap();
         assert_eq!(v["required"].as_array().unwrap().len(), 8);
+        let v: Value = serde_json::from_str(REPLY_SCHEMA).unwrap();
+        assert_eq!(v["required"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn replies_keep_patches_that_apply() {
+        let dir = std::env::temp_dir().join(format!("harkness-test-{}", std::process::id()));
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&tree, &["init", "-q"]).unwrap();
+        let job = Job {
+            id: 7,
+            task_id: 2,
+            head_sha: "abcdef123".into(),
+            ..Job::default()
+        };
+        let good = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n";
+        let r = json!({"comment_id": "PRRC_1", "author": "rev", "quote": "two?", "path": "a.txt", "line": 2,
+            "decision": "agree", "reply": "Changed it to three.", "patch": good});
+        let got = reply_from(&r, &job, 1, Some(&tree));
+        assert_eq!((got.severity.as_str(), got.post), ("agree", true));
+        assert_eq!(
+            (got.reply_to.as_deref(), got.claim.as_str()),
+            (Some("PRRC_1"), "rev: two?")
+        );
+        assert!(got.detail.starts_with("The patch applies to abcdef1"), "{}", got.detail);
+        assert_eq!(std::fs::read_to_string(dir.join("patch-1.diff")).unwrap(), good);
+
+        let bad = json!({"decision": "agree", "reply": "x", "patch": good.replace(" one", " uno")});
+        assert!(
+            reply_from(&bad, &job, 2, Some(&tree))
+                .detail
+                .starts_with("The patch doesn't apply")
+        );
+        let ask = json!({"decision": "ask you", "reply": "", "patch": ""});
+        let got = reply_from(&ask, &job, 3, Some(&tree));
+        assert!(!got.post && got.patch.is_none() && got.detail.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -610,7 +746,7 @@ mod tests {
                 dir: "/j/tree".into(),
             },
         };
-        let p = prompt(&task, &job, &prepared, Path::new("/j"), Some("old"));
+        let p = prompt(&task, &job, &prepared, Path::new("/j"), Some("old"), "me");
         assert!(p.starts_with("/review-pr https://github.com/o/r/pull/1 (local clone: /c;"));
         assert!(p.contains("<base> is origin/main and <head> is new"));
         assert!(p.contains("git diff old...new"));
@@ -618,7 +754,14 @@ mod tests {
             kind: "review".into(),
             ..job
         };
-        assert!(!prompt(&task, &first, &prepared, Path::new("/j"), Some("old")).contains("re-review"));
+        assert!(!prompt(&task, &first, &prepared, Path::new("/j"), Some("old"), "me").contains("re-review"));
+        let reply = Job {
+            kind: "reply".into(),
+            ..first
+        };
+        let p = prompt(&task, &reply, &prepared, Path::new("/j"), Some("old"), "me");
+        assert!(p.starts_with("/respond-to-review https://github.com/o/r/pull/1 ("));
+        assert!(p.contains("I'm me, the PR's author") && !p.contains("re-review"));
     }
 
     #[test]

@@ -85,7 +85,13 @@ pub fn add(conn: &Connection, url: &str) -> Result<i64> {
     }
     let (pr, items) = github::pr_by_number(&host, &repo, number)?;
     let existing = db::task_by_key(conn, &host, &repo, number)?;
-    let role = existing.as_ref().map(|t| Role::parse(&t.role)).unwrap_or(Role::Added);
+    let me = db::get_meta(conn, &format!("login:{host}"))?.unwrap_or_default();
+    let role = match &existing {
+        Some(t) => Role::parse(&t.role),
+        // Your own PR gets replies drafted, not a review, even before sync has classified it.
+        None if pr.author == me => Role::Author,
+        None => Role::Added,
+    };
     let requested = existing.as_ref().is_some_and(|t| t.requested);
     let tx = conn.unchecked_transaction()?;
     let id = db::upsert_task(&tx, &pr, role.as_str(), requested, &fmt_ts(now()))?;
