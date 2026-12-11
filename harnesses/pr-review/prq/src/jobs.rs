@@ -89,7 +89,7 @@ pub const REPLY_SCHEMA: &str = r#"{
 /// Tools that only read. Left out because their options can run programs, write or post:
 /// `git grep` (`-O<cmd>` runs a command, in spellings no pattern can list: `-nOsh`, `--open=`),
 /// `git fetch` (`--upload-pack`), `git remote` (`add`, `set-url`) and `gh api` (`-f` makes it a
-/// POST). Instead, harkness fetches the PR itself, checks its head out for Read, Grep and Glob,
+/// POST). Instead, prq fetches the PR itself, checks its head out for Read, Grep and Glob,
 /// and writes the PR's comments to a file.
 const ALLOWED_TOOLS: &[&str] = &[
     "Read",
@@ -143,7 +143,7 @@ pub fn spawn(job_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Where to review `repo`: a clone named in `[clones]`, else one harkness keeps under the data
+/// Where to review `repo`: a clone named in `[clones]`, else one prq keeps under the data
 /// folder. That one is a full clone: in a partial one (`--filter=blob:none`), history-wide commands
 /// like `git log -S` download file contents one at a time and take many minutes.
 pub fn clone_dir(cfg: &Config, host: &str, repo: &str) -> Result<PathBuf> {
@@ -189,7 +189,7 @@ pub fn rules_path(repo: &str) -> PathBuf {
     config::config_dir().join("rules").join(format!("{repo}.md"))
 }
 
-/// What harkness prepared before the agent starts.
+/// What prq prepared before the agent starts.
 struct Prepared {
     clone: PathBuf,
     /// `<remote>/<base branch>`, freshly fetched.
@@ -203,7 +203,7 @@ fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: 
     let mut notes = vec![
         format!("local clone: {}", p.clone.display()),
         format!(
-            "harkness already fetched the PR, so don't fetch: <base> is {} and <head> is {}",
+            "prq already fetched the PR, so don't fetch: <base> is {} and <head> is {}",
             p.base, p.head
         ),
         format!(
@@ -240,7 +240,7 @@ fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: 
     format!("/review-pr {} ({})", task.pr.url, notes.join("; "))
 }
 
-/// Runs git in `dir` for harkness's own housekeeping.
+/// Runs git in `dir` for prq's own housekeeping.
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -577,7 +577,7 @@ fn reply_from(r: &Value, job: &Job, n: i64, tree: Option<&Path>) -> Finding {
 }
 
 /// Checks that `patch` applies to the checkout and saves it in the job folder (the checkout's
-/// parent) for `git apply`. harkness never applies it: your branch is yours to change.
+/// parent) for `git apply`. prq never applies it: your branch is yours to change.
 fn check_patch(tree: &Path, n: i64, patch: &str) -> Result<PathBuf> {
     let file = tree.parent().unwrap_or(tree).join(format!("patch-{n}.diff"));
     std::fs::write(&file, patch)?;
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn replies_keep_patches_that_apply() {
-        let dir = std::env::temp_dir().join(format!("harkness-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prq-test-{}", std::process::id()));
         let tree = dir.join("tree");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::write(tree.join("a.txt"), "one\ntwo\n").unwrap();

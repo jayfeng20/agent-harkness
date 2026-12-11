@@ -17,15 +17,15 @@ user's explicit yes.
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, `/respond-to-review`, `/learn-rules` | done |
-| `harkness/` | One Rust binary: TUI, background watcher, CLI | done (M2–M7) |
+| `harnesses/pr-review/prq/` | One Rust binary: TUI, background watcher, CLI | done (M2–M7) |
 
-Skills do judgment (reviewing, drafting replies, proposing rules). `harkness` does everything
+Skills do judgment (reviewing, drafting replies, proposing rules). `prq` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
 sending to GitHub, merging rules.
 
 ## A day with it
 
-1. Keep `harkness` open in a terminal tab. The **Needs you** tab lists review requests, replies
+1. Keep `prq` open in a terminal tab. The **Needs you** tab lists review requests, replies
    on your PRs, failing CI and re-reviews, most urgent first, each with a status.
 2. When a new event arrives, the watcher runs the matching job in the background. The status
    moves `new` → `queued` → `drafting` → `draft ready`.
@@ -33,7 +33,7 @@ sending to GitHub, merging rules.
    edit or reject each comment with keys.
 4. Press `S`, then answer `y` to "Send 3 comments to api#412 as a pending review? (y/n)". Review
    them on GitHub and click Submit yourself. Approving and requesting changes stay on GitHub.
-5. `harkness` reads back what you kept, edited or deleted, and records it.
+5. `prq` reads back what you kept, edited or deleted, and records it.
 
 ## TUI
 
@@ -94,7 +94,7 @@ Any action that sends something off the machine asks for `y`/`n` first.
 
 ## Automatic jobs
 
-A watcher starts drafts nobody asked for yet. It runs in `harkness watch`, which `harkness
+A watcher starts drafts nobody asked for yet. It runs in `prq watch`, which `prq
 service install` keeps running in the background with launchd, or, when no service is watching, in
 an open TUI. A lock makes sure only one of them does; the header says which.
 
@@ -104,11 +104,11 @@ an open TUI. A lock makes sure only one of them does; the header says which.
 | Your review requested again, after you reviewed | Re-review, focused on what changed since |
 | Review requested from your team | Off |
 | New commits after a draft you haven't sent (`stale`) | Draft again |
-| New comments from others on your PR | Draft replies, with fixes as patches harkness never applies |
+| New comments from others on your PR | Draft replies, with fixes as patches prq never applies |
 | New comments where you're involved; CI failed on your PR | Not planned yet: the queue already shows them |
 
 New commits after you've *reviewed* start nothing; only a new review request does. Auto-run counts
-only requests that arrive after harkness first watched, so the first start doesn't draft every old
+only requests that arrive after prq first watched, so the first start doesn't draft every old
 request at once; `a` drafts those. A PR is drafted once it has been quiet for
 `wait_for_quiet_minutes`, at most `max_parallel_jobs` at a time, and not after the day's finished
 runs have cost `max_cost_per_day_usd`. PRs that match a `[[skip]]` rule, drafts and PRs over
@@ -116,7 +116,7 @@ runs have cost `max_cost_per_day_usd`. PRs that match a `[[skip]]` rule, drafts 
 ready, a desktop notification says so (`notify = false` turns that off).
 
 ```toml
-# ~/.config/agent-harkness/config.toml
+# ~/.config/prq/config.toml
 notify = true
 
 [auto_run]
@@ -149,8 +149,8 @@ timeout_minutes = 30
 ```
 
 - **Engine.** Jobs run the same skills headlessly, in a clone of the PR's repo (one you name in
-  `[clones]`, else a full clone `harkness` keeps under its data folder). Before the agent starts,
-  `harkness` fetches the PR, pins its current head and checks that commit out into the job folder.
+  `[clones]`, else a full clone `prq` keeps under its data folder). Before the agent starts,
+  `prq` fetches the PR, pins its current head and checks that commit out into the job folder.
   Then it runs `claude -p "/review-pr <url> (notes)" --output-format stream-json --json-schema
   <findings schema> --max-budget-usd <cap> --allowedTools <list>`. The notes give the clone, the
   base and pinned head, the checkout, a file with the PR's comments, your personal rules for the
@@ -164,16 +164,16 @@ timeout_minutes = 30
 - **Replies.** On your own PR, when someone is waiting for an answer, `a` runs
   `/respond-to-review`; otherwise it reviews your PR, which is handy before asking others. For
   each open point from others, the agent decides agree, done, disagree, answer or ask you, and
-  drafts the reply. A fix comes as a patch against the head; harkness checks it with
+  drafts the reply. A fix comes as a patch against the head; prq checks it with
   `git apply --check` and saves it in the job folder for you to apply, but never touches your
   branch. `S` sends the checked replies as one pending review: replies to line comments join
   their threads (through GraphQL, since the REST API can't add a thread reply to a pending
   review), and replies to top-level comments go in the review body under a quote. A newer
   comment from someone else supersedes the draft. Auto-run counts a comment as waiting until you
   comment or review, not merely look.
-- **Auth.** Jobs use the agent's own login by default. `harkness` removes `ANTHROPIC_API_KEY`
+- **Auth.** Jobs use the agent's own login by default. `prq` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
-  on whatever hosts it's logged into; if a host isn't, `harkness` asks you to run `gh auth login`.
+  on whatever hosts it's logged into; if a host isn't, `prq` asks you to run `gh auth login`.
 - **Staleness.** Each draft is tied to the PR's head commit. New commits mark it `stale`, and
   auto-run drafts it again after the quiet period.
 - **Untrusted input.** PR text can contain instructions aimed at the agent. Jobs get tools that
@@ -189,25 +189,25 @@ timeout_minutes = 30
 ## Review memory
 
 - Every finding and your decision on it is stored in SQLite at
-  `~/.local/share/agent-harkness/harkness.db`. Decisions come from TUI keys and from what you kept,
+  `~/.local/share/prq/prq.db`. Decisions come from TUI keys and from what you kept,
   edited or deleted in the pending review on GitHub.
 - Rules have layers: universal (`review-rules.md`, public), then personal rules per repo
-  (`~/.config/agent-harkness/rules/<owner>/<repo>.md`, private), then the repo's own `REVIEW.md` /
+  (`~/.config/prq/rules/<owner>/<repo>.md`, private), then the repo's own `REVIEW.md` /
   `AGENTS.md`.
-- `/learn-rules` reads `harkness decisions` and proposes new rules from repeated rejections;
+- `/learn-rules` reads `prq decisions` and proposes new rules from repeated rejections;
   you approve each one. Only `intentional` and `taste` skips (and comments you deleted on GitHub)
   become rules, and repeated edits become rules for how comments are written; `wrong` points to a
   reviewer prompt that needs fixing.
 - Findings a personal rule drops are listed under **Filtered out** with the rule, never silently
   dropped.
-- `harkness stats` (or `:stats` in the TUI) shows what the agent cost and how its findings fared:
+- `prq stats` (or `:stats` in the TUI) shows what the agent cost and how its findings fared:
   sent, then kept, edited or deleted; skipped, by reason; by severity and by repo.
 
 ## Privacy
 
 This repo is public and holds only generic rules, skills and code. All data (findings,
-decisions, personal rules, repo names) lives on the machine in `~/.local/share/agent-harkness/`
-and `~/.config/agent-harkness/`. Anything a tool must write inside the repo goes under a
+decisions, personal rules, repo names) lives on the machine in `~/.local/share/prq/`
+and `~/.config/prq/`. Anything a tool must write inside the repo goes under a
 gitignored path.
 
 ## Measured

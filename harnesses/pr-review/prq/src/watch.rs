@@ -1,5 +1,5 @@
 //! Starts drafts nobody asked for yet: the `[auto_run]` triggers, within `[limits]`. Runs in
-//! `harkness watch` (the background service) or, when no service is watching, in the TUI.
+//! `prq watch` (the background service) or, when no service is watching, in the TUI.
 
 use std::fs::{File, TryLockError};
 use std::process::Command;
@@ -48,7 +48,7 @@ pub struct Due {
 }
 
 /// What to draft now, in your order, within the parallel and daily limits. `since` is when
-/// harkness first watched: older review requests wait for you to press `a`.
+/// prq first watched: older review requests wait for you to press `a`.
 pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
     if queue::spent_today(rows, now) >= cfg.limits.max_cost_per_day_usd {
         return vec![];
@@ -134,12 +134,12 @@ fn lock_file() -> Result<File> {
         .open(config::data_dir().join("watch.lock"))?)
 }
 
-/// `harkness watch`: sync and start due drafts every `poll_seconds`, forever. If a TUI is already
+/// `prq watch`: sync and start due drafts every `poll_seconds`, forever. If a TUI is already
 /// watching, waits for it to quit.
 pub fn run_forever() -> Result<()> {
     let lock = lock_file()?;
     if lock.try_lock().is_err() {
-        eprintln!("{} another harkness is watching; waiting for it to quit", fmt_ts(now()));
+        eprintln!("{} another prq is watching; waiting for it to quit", fmt_ts(now()));
         lock.lock()?;
     }
     let conn = db::open(&config::db_path())?;
@@ -195,7 +195,7 @@ pub fn notify_job(conn: &Connection, job_id: i64) {
             first_line(job.error.as_deref().unwrap_or("?"))
         ),
     };
-    notify("harkness", &body);
+    notify("prq", &body);
 }
 
 /// A desktop notification. Best effort: nothing happens where none is available.
@@ -274,11 +274,7 @@ mod tests {
             row(1, "reviewer", "05T00:00", vec![], &cfg),
             row(2, "reviewer", "02T00:00", vec![], &cfg),
         ];
-        assert_eq!(
-            run(&rows, &cfg, "03T00:00"),
-            [1],
-            "#2 was requested before harkness watched"
-        );
+        assert_eq!(run(&rows, &cfg, "03T00:00"), [1], "#2 was requested before prq watched");
     }
 
     #[test]

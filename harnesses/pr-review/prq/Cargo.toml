@@ -1,5 +1,5 @@
 [package]
-name = "harkness"
+name = "prq"
 version = "0.1.0"
 edition = "2024"
 description = "Terminal queue for PR work: review requests, replies and drafts, led by the user"

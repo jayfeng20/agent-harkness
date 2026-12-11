@@ -189,7 +189,7 @@ fn draw_list(f: &mut Frame, app: &mut App) {
 fn header_line(app: &App) -> Line<'static> {
     let info = app.sync.lock().unwrap();
     let mut spans = vec![
-        Span::styled(" harkness ", Style::new().fg(Color::Black).bg(Color::Cyan).bold()),
+        Span::styled(" prq ", Style::new().fg(Color::Black).bg(Color::Cyan).bold()),
         Span::raw(" "),
         Span::styled(app.logins.join(" "), Style::new().fg(Color::Cyan)),
         Span::styled("  ", DIM),

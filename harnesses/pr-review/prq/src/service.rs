@@ -1,4 +1,4 @@
-//! Runs `harkness watch` in the background with launchd (macOS), so drafts are ready when you sit
+//! Runs `prq watch` in the background with launchd (macOS), so drafts are ready when you sit
 //! down. The agent starts at login and restarts if it crashes.
 
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config;
 
-const LABEL: &str = "agent-harkness.watch";
+const LABEL: &str = "prq.watch";
 
 fn plist_path() -> PathBuf {
     config::home()
@@ -24,7 +24,7 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// launchd starts agents with a bare PATH and none of your shell's variables, so the ones harkness
+/// launchd starts agents with a bare PATH and none of your shell's variables, so the ones prq
 /// needs (to find `gh`, `git` and `claude`, and its own folders) are copied in at install time.
 pub fn plist(exe: &Path, env: &[(String, String)], log: &Path) -> String {
     let env: String = env
@@ -78,7 +78,7 @@ fn launchctl(args: &[&str]) -> Result<std::process::Output> {
 fn macos_only() -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!(
-            "the background service uses launchd, so it's macOS only; run `harkness watch` under your own supervisor instead"
+            "the background service uses launchd, so it's macOS only; run `prq watch` under your own supervisor instead"
         );
     }
     Ok(())
@@ -118,7 +118,7 @@ pub fn uninstall() -> Result<()> {
 pub fn status() -> Result<String> {
     macos_only()?;
     if !plist_path().exists() {
-        return Ok("not installed; `harkness service install` starts it".into());
+        return Ok("not installed; `prq service install` starts it".into());
     }
     let out = launchctl(&["print", &format!("{}/{LABEL}", domain()?)])?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -140,11 +140,11 @@ mod tests {
     #[test]
     fn plist_runs_watch_with_the_environment() {
         let p = plist(
-            Path::new("/bin/harkness"),
+            Path::new("/bin/prq"),
             &[("PATH".into(), "/usr/bin:/opt/a&b".into())],
             Path::new("/data/watch.log"),
         );
-        assert!(p.contains("<string>/bin/harkness</string>\n\t\t<string>watch</string>"));
+        assert!(p.contains("<string>/bin/prq</string>\n\t\t<string>watch</string>"));
         assert!(p.contains("<key>PATH</key>\n\t\t<string>/usr/bin:/opt/a&amp;b</string>"));
         assert!(p.contains("<key>KeepAlive</key>\n\t<true/>"));
         assert_eq!(p.matches("/data/watch.log").count(), 2);
