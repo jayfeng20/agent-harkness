@@ -1,6 +1,6 @@
 # agent-harkness
 
-Agent harnesses led by the user: agents prepare, you decide. Works with Claude Code and Codex.
+Various agent harnesses. Works with Claude Code and Codex.
 
 ## What's here
 
