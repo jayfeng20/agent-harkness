@@ -1,6 +1,6 @@
 # prq
 
-Your PR work in one terminal queue: review requests, replies on your own PRs, failing CI. It
+Your PR work in one terminal queue: review requests, and comments waiting for your answer. It
 runs the `pr-review` skills in the background with Claude Code, so drafts are waiting when you
 look, and nothing reaches GitHub until you confirm. It reads GitHub through `gh`, so it works with
 every host you've run `gh auth login` for.
@@ -36,7 +36,7 @@ poll_seconds = 60
 title_max = 48              # longer titles are cut in the list
 snooze_hours = 4
 ignore_authors = []         # besides bots, whose activity never counts as new
-notify = true               # desktop notification when a draft is ready
+notify = true               # desktop notification when a task arrives or a draft is ready
 
 [auto_run]
 review_requested = true

@@ -8,18 +8,21 @@ use super::{App, Mode, Section};
 use crate::db::{Finding, Item, Task};
 use crate::jobs;
 use crate::queue::Row;
-use crate::status::{self, Status, Tab};
+use crate::status::{self, Draft, Status, Tab};
 use crate::util::{ago, ago_phrase, first_line, fit, truncate, ts};
 
 // List columns, in characters. The title takes what's left, up to `title_max`.
 const W_MARK: usize = 2;
 const W_NUM: usize = 3;
-const W_TYPE: usize = 9;
+const W_TYPE: usize = 8;
 const W_PR: usize = 22;
 const W_FROM: usize = 12;
 const W_WAIT: usize = 7;
-const W_STATUS: usize = 18;
-const GAPS: usize = 6;
+const W_STATUS: usize = 13;
+const W_NEW: usize = 7;
+const W_AGENT: usize = 18;
+const W_STATE: usize = 17;
+const GAPS: usize = 9;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const ORANGE: Color = Color::Indexed(208);
@@ -43,22 +46,33 @@ pub fn status_style(s: Status) -> Style {
     match s {
         Status::New => s0.fg(Color::Blue).bold(),
         Status::ReReview => s0.fg(Color::LightBlue).bold(),
-        Status::Sent => s0.fg(Color::Cyan),
-        Status::Queued | Status::Drafting => s0.fg(Color::Yellow),
-        Status::DraftReady => s0.fg(Color::Green).bold(),
-        Status::Stale => s0.fg(ORANGE),
-        Status::Failed => s0.fg(Color::Red).bold(),
-        Status::Skipped => s0.fg(Color::Gray),
-        Status::NewReplies(_) | Status::NewComments(_) => s0.fg(Color::Magenta).bold(),
-        Status::CiFailed | Status::ChangesRequested => s0.fg(Color::Red),
-        Status::Approved => s0.fg(Color::Green),
-        Status::Reviewed | Status::Waiting | Status::Fyi | Status::Snoozed => DIM,
-        Status::Merged | Status::Closed | Status::Done => DIM,
+        Status::ToAnswer(_) => s0.fg(Color::Magenta).bold(),
+        Status::Pending => s0.fg(Color::Cyan),
+        Status::Snoozed | Status::Withdrawn | Status::Done => DIM,
+    }
+}
+
+pub fn draft_style(d: Draft) -> Style {
+    let s0 = Style::new();
+    match d {
+        Draft::Skipped => s0.fg(Color::Gray),
+        Draft::Queued | Draft::Drafting => s0.fg(Color::Yellow),
+        Draft::Ready => s0.fg(Color::Green).bold(),
+        Draft::Stale => s0.fg(ORANGE),
+        Draft::Failed => s0.fg(Color::Red).bold(),
+    }
+}
+
+fn state_style(state: &str) -> Style {
+    match state {
+        "ci failed" | "changes requested" => Style::new().fg(Color::Red),
+        "approved" => Style::new().fg(Color::Green),
+        _ => DIM,
     }
 }
 
 fn title_width(app: &App, total: usize) -> usize {
-    let fixed = W_MARK + W_NUM + W_TYPE + W_PR + W_FROM + W_WAIT + W_STATUS + GAPS;
+    let fixed = W_MARK + W_NUM + W_TYPE + W_PR + W_FROM + W_WAIT + W_STATUS + W_NEW + W_AGENT + W_STATE + GAPS;
     let room = total.saturating_sub(fixed).max(8);
     if app.wide { room } else { room.min(app.cfg.title_max) }
 }
@@ -238,7 +252,7 @@ fn tabs_widget(app: &App) -> Tabs<'static> {
 fn columns_line(tw: usize) -> Line<'static> {
     Line::styled(
         format!(
-            "{}{} {} {} {} {} {} {}",
+            "{}{} {} {} {} {} {} {} {} {} {}",
             " ".repeat(W_MARK),
             fit("#", W_NUM),
             fit("TYPE", W_TYPE),
@@ -246,7 +260,10 @@ fn columns_line(tw: usize) -> Line<'static> {
             fit("TITLE", tw),
             fit("FROM", W_FROM),
             fit("WAITING", W_WAIT),
-            "STATUS"
+            fit("STATUS", W_STATUS),
+            fit("NEW", W_NEW),
+            fit("AGENT", W_AGENT),
+            "STATE"
         ),
         Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD),
     )
@@ -274,10 +291,9 @@ fn list_lines(app: &App, tw: usize, width: usize) -> (Vec<ListItem<'static>>, Op
 fn row_line(app: &App, n: usize, row: &Row, tw: usize) -> Line<'static> {
     let t = &row.task;
     let open = app.expanded.contains(&t.id);
-    let fresh = matches!(
-        row.status,
-        Status::New | Status::ReReview | Status::DraftReady | Status::NewReplies(_) | Status::NewComments(_)
-    );
+    let fresh =
+        matches!(row.status, Status::New | Status::ReReview | Status::ToAnswer(_)) || row.draft == Some(Draft::Ready);
+    let state = status::pr_state(&t.pr);
     let title_style = if fresh {
         Style::new().add_modifier(Modifier::BOLD)
     } else {
@@ -295,7 +311,19 @@ fn row_line(app: &App, n: usize, row: &Row, tw: usize) -> Line<'static> {
         Span::styled(format!("{} ", fit(&t.pr.title, tw)), title_style),
         Span::styled(format!("{} ", fit(&row.from(), W_FROM)), Style::new().fg(Color::Gray)),
         Span::styled(format!("{} ", fit(&since, W_WAIT)), DIM),
-        Span::styled(row.status.label(), status_style(row.status)),
+        Span::styled(
+            format!("{} ", fit(&row.status.label(), W_STATUS)),
+            status_style(row.status),
+        ),
+        Span::styled(
+            format!("{} ", fit(&row.new_label(), W_NEW)),
+            Style::new().fg(Color::Magenta),
+        ),
+        Span::styled(
+            format!("{} ", fit(&row.draft_label(), W_AGENT)),
+            row.draft.map(draft_style).unwrap_or_default(),
+        ),
+        Span::styled(state, state_style(state)),
     ];
     if app.cut == Some(t.id) {
         for s in &mut spans {
@@ -366,6 +394,17 @@ fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'stati
 
 /// "Draft: needs changes · 3 comments, 2 checked · $1.20 · 5m ago", or the latest run's state.
 fn draft_summary(row: &Row, app: &App) -> Option<String> {
+    if row.draft == Some(Draft::Skipped) {
+        let why = row
+            .facts
+            .auto_skip
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        return Some(format!(
+            "Agent: not drafted automatically because {why}; a drafts it anyway"
+        ));
+    }
     let job = row.latest_job()?;
     let when = |s: Option<&str>| s.and_then(ts).map(|t| ago_phrase(t, app.now)).unwrap_or_default();
     Some(match job.status.as_str() {
@@ -882,6 +921,13 @@ fn overview(row: &Row, app: &App) -> Text<'static> {
             Span::styled(format!("{:<14}", "Status"), Style::new().fg(Color::Yellow)),
             Span::styled(row.status.label(), status_style(row.status)),
             Span::styled(format!("  {}", status::reason(&row.facts, row.status)), DIM),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{:<14}", "Agent"), Style::new().fg(Color::Yellow)),
+            match row.draft {
+                Some(d) => Span::styled(row.draft_label(), draft_style(d)),
+                None => Span::raw("-"),
+            },
         ]),
         kv(
             "State",

@@ -25,10 +25,10 @@ sending to GitHub, merging rules.
 
 ## A day with it
 
-1. Keep `prq` open in a terminal tab. The **Needs you** tab lists review requests, replies
-   on your PRs, failing CI and re-reviews, most urgent first, each with a status.
-2. When a new event arrives, the watcher runs the matching job in the background. The status
-   moves `new` → `queued` → `drafting` → `draft ready`.
+1. Keep `prq` open in a terminal tab. The **Waiting on you** tab lists everything that needs
+   you: review requests, re-reviews, and comments addressed to you, in your order.
+2. When one arrives, you get a notification, and the watcher runs the matching job in the
+   background. The agent column moves `review queued` → `drafting review` → `review ready`.
 3. Open an item: the PR explanation and numbered draft comments are already there. Toggle,
    edit or reject each comment with keys.
 4. Press `S`, then answer `y` to "Send 3 comments to api#412 as a pending review? (y/n)". Review
@@ -39,10 +39,11 @@ sending to GitHub, merging rules.
 
 **One task per PR** (host + repo + number). Syncing again never duplicates it; everything that
 happens on the PR (review requests, reviews, comments, replies, commits) becomes an item on that
-task.
+task. A PR is listed only while something there is, or was, for you: a review request, comments
+addressed to you, or a draft you asked for. Your own PR with nothing to answer isn't a task.
 
-Tabs: **Needs you**, **Waiting on others**, **FYI**, **Done**. Columns: #, Type, PR, Title, From,
-Waiting, Status. Titles are cut at `title_max` (48) characters; expand the row or press `w` to see
+Tabs: **Waiting on you** and **Done**. Columns: #, Type, PR, Title, From, Waiting, Status, New,
+Agent, State. Titles are cut at `title_max` (48) characters; expand the row or press `w` to see
 them whole. A header shows the account, the last sync and any sync error.
 
 - `space` expands a task in place: the whole title, why it has its status, and its latest items,
@@ -52,25 +53,22 @@ them whole. A header shows the account, the last sync and any sync error.
   **activity** (every comment in full), **history** (requests, reviews, commits, agent runs) and
   **log** (every agent run and what it did, step by step). Leaving marks it all seen.
 
-For a PR you review, a review request opens a cycle and your submitted review closes it. After
-that, only comments and replies from others count as new; new commits alone change nothing, and
-only a new review request reopens the cycle (`re-review`). Bots never count.
+For a PR you review, a review request opens a cycle and your submitted review closes it; new
+commits alone change nothing, and only a new review request reopens the cycle (`re-review`).
+Comments are addressed to you when they're on your PR, replies in a review thread you've written
+in, or mention you. Bots never count.
 
-| Status | Color | Meaning |
+Each column has one source, so nothing hides anything else:
+
+| Column | Source | Values |
 |---|---|---|
-| `new` | blue | Review requested; you haven't reviewed it |
-| `re-review` | light blue | You reviewed; your review was requested again |
-| `queued`, `drafting` | yellow | Agent waiting or running |
-| `draft ready` | green | The agent's review is ready for you |
-| `stale` | orange | New commits since the draft |
-| `failed` | red | The agent run failed; the log says why |
-| `sent` | cyan | Your pending review is on GitHub; submit it there |
-| `reviewed` | dim | You reviewed; nothing new from others since |
-| `new replies (n)` | magenta | You reviewed or commented; n comments or replies from others since |
-| `new comments (n)` | magenta | Your PR: n comments you haven't answered or seen |
-| `ci failed`, `changes requested`, `approved`, `waiting` | red, red, green, dim | Your PR's state |
-| `skipped` | gray | Auto-run left it to you: a skip rule, a draft PR, or too big; `a` drafts it anyway |
-| `fyi`, `snoozed`, `done`, `merged`, `closed` | dim | Nothing needs you; `done` comes back when something new arrives |
+| Status | Your part; decides the tab | `new`, `re-review` (blue): review requested. `to answer (n)` (magenta): n comments for you since you last answered; looking doesn't clear it, replying or `x` does. `pending` (cyan): your pending review is on GitHub; submit it there. `snoozed`, `withdrawn` (the request was withdrawn before you reviewed), `done` (dim) |
+| New | Others, since you last looked | `2c 1r`: comments, and replies (later comments in a review thread) |
+| Agent | prq's draft, named by what it's for | `review queued`, `drafting replies` (yellow), `re-review ready` (green), `review stale` (orange: new commits since), `review failed` (red), `skipped: too big` (gray: auto-run left it to you; `a` drafts it anyway) |
+| State | The PR on GitHub, for information | `ci failed`, `changes requested` (red), `approved` (green), `ci running`, `draft`, `merged`, `closed` |
+
+A task is **done** when you've submitted your review or answered, marked it done with `x`
+(which also drops its draft), or the PR closed. It comes back when something newer needs you.
 
 | Key | Action |
 |---|---|
@@ -105,14 +103,16 @@ an open TUI. A lock makes sure only one of them does; the header says which.
 | Review requested from your team | Off |
 | New commits after a draft you haven't sent (`stale`) | Draft again |
 | New comments from others on your PR | Draft replies, with fixes as patches prq never applies |
-| New comments where you're involved; CI failed on your PR | Not planned yet: the queue already shows them |
+| Replies to you on others' PRs, mentions | Listed as `to answer`; drafting them is planned |
 
 New commits after you've *reviewed* start nothing; only a new review request does. Auto-run counts
 only requests that arrive after prq first watched, so the first start doesn't draft every old
 request at once; `a` drafts those. A PR is drafted once it has been quiet for
 `wait_for_quiet_minutes`, at most `max_parallel_jobs` at a time, and not after the day's finished
 runs have cost `max_cost_per_day_usd`. PRs that match a `[[skip]]` rule, drafts and PRs over
-`max_changed_lines` show as `skipped`, with the reason; `a` still drafts them. When a draft is
+`max_changed_lines` show as `skipped` in the agent column, with the reason; `a` still drafts
+them. With `notify = true`, a desktop notification tells you when a task arrives (one summary
+for more than three at once) and when its draft is ready. When a draft is
 ready, a desktop notification says so (`notify = false` turns that off).
 
 ```toml
