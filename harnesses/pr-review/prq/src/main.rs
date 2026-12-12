@@ -28,6 +28,9 @@ use crate::util::{ago, now, truncate};
 #[derive(Parser)]
 #[command(name = "prq", version)]
 struct Cli {
+    /// The queue's colours, instead of `theme` in the config
+    #[arg(long, value_enum)]
+    theme: Option<tui::theme::Theme>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -88,7 +91,8 @@ enum ServiceAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = Config::load()?;
+    let mut cfg = Config::load()?;
+    cfg.theme = cli.theme.unwrap_or(cfg.theme);
     let Some(cmd) = cli.cmd else {
         ensure_service()?;
         return tui::run(cfg);

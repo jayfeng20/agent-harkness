@@ -37,6 +37,7 @@ Settings go in `~/.config/prq/config.toml`; every key is optional:
 hosts = ["github.com"]
 poll_seconds = 60
 title_max = 48              # longer titles are cut in the list
+theme = "default"           # or gruvbox-dark, catppuccin-frappe; `prq --theme` overrides it
 snooze_hours = 4
 ignore_authors = []         # besides bots, whose activity never counts as new
 notify = true               # desktop notification when a task arrives or a draft is ready
