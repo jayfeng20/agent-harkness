@@ -9,6 +9,9 @@ anything that doesn't survive contact with the code. A short, correct list is th
   every **Handoff** item, and anything you'll put in **Findings**. Where a finding cites a rule,
   open the rule.
 - Drop findings according to `review-rules.md` and the user's personal rules.
+- With earlier drafts of this review: drop a finding the user already sent, or skipped as
+  `wrong`, `intentional` or `taste`, unless the code it's about has changed since. For one they
+  sent, check whether the author addressed it instead.
 - Merge duplicates. When two reviewers found the same thing independently, say so; it's a strong
   signal.
 - Check each **Uncertain** item: promote it if it holds up; otherwise make it a Check yourself or
@@ -48,5 +51,5 @@ passed before".
 Skip it if nothing stands out.
 
 **Filtered out**: how many findings you dropped, and the 2–3 most instructive reasons. Then list
-every finding a personal rule dropped, one line each with the rule, so the user can see what
-their rules hide and loosen one that hides too much.
+every finding a personal rule or an earlier decision dropped, one line each with the rule or the
+decision, so the user can see what's hidden and loosen a rule that hides too much.

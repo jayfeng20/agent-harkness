@@ -123,7 +123,7 @@ impl Row {
                 .facts
                 .unanswered()
                 .last()
-                .map(|(_, a)| a.clone())
+                .map(|c| c.author.clone())
                 .unwrap_or_default(),
             _ if self.facts.role == Role::Author => String::new(),
             _ => self.task.pr.author.clone(),
@@ -135,7 +135,7 @@ impl Row {
         let f = &self.facts;
         match self.status {
             Status::New | Status::ReReview | Status::Withdrawn => f.request_at,
-            Status::ToAnswer(_) => f.unanswered().next().map(|(t, _)| *t),
+            Status::ToAnswer(_) => f.unanswered().next().map(|c| c.at),
             Status::Pending => f.my_pending,
             Status::Done if self.draft.is_some() => self.latest_job().and_then(|j| ts(&j.created_at)),
             Status::Done => f

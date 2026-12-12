@@ -55,6 +55,8 @@ Keep this light; reviewers read what they need.
 - The user's personal rules for this repo, if they have any:
   `${XDG_CONFIG_HOME:-~/.config}/prq/rules/<owner>/<repo>.md` (`/learn-rules` writes
   them). They come after `review-rules.md` and before the repo's own rules.
+- Earlier drafts of this review, if the notes name a file of them: each earlier finding, with
+  what the user did with it (sent, skipped and why, or left unchecked).
 
 Print a 3-line orientation (title, author, size, areas touched) so the user sees progress.
 

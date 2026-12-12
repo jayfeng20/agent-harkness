@@ -147,9 +147,9 @@ pub struct Facts {
     /// When you started the pending review you have on GitHub, if any.
     pub my_pending: Option<Ts>,
     /// Comments, replies and reviews with text by others (bots excluded) that are addressed to
-    /// you, oldest first, with their authors: on your PR all of them; elsewhere
-    /// replies in threads you've written in, and mentions of you.
-    pub to_you: Vec<(Ts, String)>,
+    /// you, oldest first: on your PR all of them; elsewhere replies in threads you've written in,
+    /// and mentions of you.
+    pub to_you: Vec<Comment>,
     pub my_last_activity: Option<Ts>,
     pub seen_at: Option<Ts>,
     pub done_at: Option<Ts>,
@@ -160,6 +160,14 @@ pub struct Facts {
     /// Why auto-run won't draft this review request, when it would otherwise.
     pub auto_skip: Option<SkipReason>,
     pub now: Ts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Comment {
+    pub at: Ts,
+    pub author: String,
+    /// GitHub's node id, as in the comments file a job gets.
+    pub gh_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +221,7 @@ impl Facts {
             .filter(|i| i.kind == "review_comment" && mine(i) && !pending(i))
             .filter_map(|i| i.extra_str("thread"))
             .collect();
-        let mut to_you: Vec<(Ts, String)> = items
+        let mut to_you: Vec<Comment> = items
             .iter()
             .filter(talk)
             .filter(|i| !mine(i) && !cfg.ignores(&i.author) && !pending(i))
@@ -222,7 +230,13 @@ impl Facts {
                     || i.extra_str("thread").is_some_and(|t| my_threads.contains(t))
                     || mentions(&i.body, me)
             })
-            .filter_map(|i| Some((at(i)?, i.author.clone())))
+            .filter_map(|i| {
+                Some(Comment {
+                    at: at(i)?,
+                    author: i.author.clone(),
+                    gh_id: i.gh_id.clone(),
+                })
+            })
             .collect();
         to_you.sort();
         Facts {
@@ -254,13 +268,15 @@ impl Facts {
         }
     }
 
-    /// What the agent drafts here: replies on your own PR when comments wait for an answer, else
-    /// a review (of your own PR too, if you ask for one).
+    /// What the agent drafts here: a review while one is requested, else replies when comments
+    /// wait for your answer, else a review (of your own PR too, if you ask for one).
     pub fn job_kind(&self) -> &'static str {
-        match self.role {
-            Role::Author if self.unanswered().next().is_some() => "reply",
-            _ if self.my_review_at.is_some() => "re-review",
-            _ => "review",
+        if !self.cycle_open() && self.unanswered().next().is_some() {
+            "reply"
+        } else if self.my_review_at.is_some() {
+            "re-review"
+        } else {
+            "review"
         }
     }
 
@@ -270,7 +286,7 @@ impl Facts {
         let job = self.job.as_ref()?;
         let mut since = self.request_at.max(self.my_review_at).max(self.done_at);
         if job.kind == "reply" {
-            since = since.max(self.to_you.last().map(|(t, _)| *t));
+            since = since.max(self.to_you.last().map(|c| c.at));
         }
         since
             .is_none_or(|s| job.created_at.is_some_and(|c| c >= s))
@@ -318,9 +334,9 @@ impl Facts {
 
     /// Comments addressed to you after you last commented, reviewed or marked the task done.
     /// Unlike `unseen`, looking at them doesn't answer them.
-    pub fn unanswered(&self) -> impl Iterator<Item = &(Ts, String)> {
+    pub fn unanswered(&self) -> impl Iterator<Item = &Comment> {
         let since = self.my_last_activity.max(self.my_review_at).max(self.done_at);
-        self.to_you.iter().filter(move |(t, _)| since.is_none_or(|s| *t > s))
+        self.to_you.iter().filter(move |c| since.is_none_or(|s| c.at > s))
     }
 
     /// Activity is "new" after you last spoke, reviewed, or looked.

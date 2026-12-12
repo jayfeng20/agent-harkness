@@ -5,7 +5,7 @@ Reviewing other people's PRs, and answering reviews on your own.
 | Skill | Does | Status |
 |---|---|---|
 | `review-pr` | Explains a PR, runs reviewer passes, verifies findings, presents a numbered list. Read-only. | ready |
-| `respond-to-review` | Drafts replies to the reviews of your PRs, with fixes as patches. Read-only. | ready |
+| `respond-to-review` | Drafts replies to the comments addressed to you: reviews of your PRs, with fixes as patches, and replies to your reviews. Read-only. | ready |
 | `learn-rules` | Proposes review rules from your decisions on past findings; writes the ones you approve | ready |
 
 The skills work on their own in Claude Code or Codex. [`prq/`](prq/README.md) is a terminal queue
@@ -23,9 +23,12 @@ that runs them in the background as PRs come in, and sends only what you approve
 
 ## How `respond-to-review` works
 
-1. Reads your PR and every point others raised that isn't resolved or answered yet.
-2. Checks each against the code at the PR's head and decides: agree (with a patch), done
-   (fixed in a later commit), disagree (with the evidence), answer (a question), or ask you.
+1. Reads the comments waiting for your answer: on your PR, every point others raised that
+   isn't resolved or answered yet; on someone else's, replies to your review comments and
+   mentions of you.
+2. Checks each against the code at the PR's head and decides: fix (with a patch, on your PR),
+   reply (an answer, a pushback, or a "fixed" the code doesn't bear out), no reply (with why;
+   for a "fixed", what it checked), or ask you.
 3. Prints the replies, ready to post as you, and the questions only you can answer. You post
    them and apply the patches yourself; `prq` can send them as a pending review.
 

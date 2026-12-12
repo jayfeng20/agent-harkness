@@ -43,6 +43,7 @@ review_requested = true
 re_review_requested = true
 team_review_requested = false
 comments_on_my_pr = true    # draft replies when others comment on your PR
+replies_to_me = true        # draft replies to your comments, and mentions, on others' PRs
 redraft_stale = true        # draft again after new commits, if you haven't sent the draft
 
 [[skip]]                    # never drafted automatically (`a` still works); repo, author or both
