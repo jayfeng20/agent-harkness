@@ -270,17 +270,20 @@ fn print_list(conn: &Connection, cfg: &Config, all: bool) -> Result<()> {
     let now = now();
     let rows = queue::load(conn, cfg, now)?;
     for tab in Tab::ALL {
-        let rs: Vec<_> = rows.iter().filter(|r| r.tab == tab).collect();
+        let rs: Vec<_> = rows.iter().filter(|r| r.tab == Some(tab)).collect();
         if rs.is_empty() || (tab == Tab::Done && !all) {
             continue;
         }
         println!("{} ({})", tab.title(), rs.len());
         for r in rs {
             println!(
-                "  {:<9}  {:<30}  {:<18}  {:>4}  {}",
+                "  {:<8}  {:<30}  {:<13}  {:<7}  {:<18}  {:<17}  {:>4}  {}",
                 r.type_label(),
                 truncate(&r.task.key(), 30),
                 r.status.label(),
+                r.new_label(),
+                r.draft_label(),
+                status::pr_state(&r.task.pr),
                 r.since().map(|t| ago(t, now)).unwrap_or_default(),
                 truncate(&r.task.pr.title, cfg.title_max)
             );

@@ -143,7 +143,7 @@ pub fn run(cfg: Config) -> Result<()> {
         cfg,
         conn,
         rows: vec![],
-        tab: Tab::NeedsYou,
+        tab: Tab::WaitingOnYou,
         cursor: 0,
         list_state: ListState::default(),
         expanded: HashSet::new(),
@@ -277,15 +277,17 @@ impl App {
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.tab == self.tab)
+            .filter(|(_, r)| r.tab == Some(self.tab))
             .filter(|(_, r)| {
                 needle.is_empty()
                     || format!(
-                        "{} {} {} {}",
+                        "{} {} {} {} {} {}",
                         r.task.key(),
                         r.task.pr.title,
                         r.task.pr.author,
-                        r.status.label()
+                        r.status.label(),
+                        r.draft_label(),
+                        crate::status::pr_state(&r.task.pr)
                     )
                     .to_lowercase()
                     .contains(&needle)
@@ -295,7 +297,7 @@ impl App {
     }
 
     pub fn count(&self, tab: Tab) -> usize {
-        self.rows.iter().filter(|r| r.tab == tab).count()
+        self.rows.iter().filter(|r| r.tab == Some(tab)).count()
     }
 
     pub fn selected(&self) -> Option<&Row> {
@@ -736,12 +738,12 @@ impl App {
             "add" => {
                 let id = sync::add(&self.conn, arg.trim())?;
                 self.reload()?;
-                self.tab = self
-                    .rows
-                    .iter()
-                    .find(|r| r.task.id == id)
-                    .map(|r| r.tab)
-                    .unwrap_or(self.tab);
+                let Some(tab) = self.rows.iter().find(|r| r.task.id == id).and_then(|r| r.tab) else {
+                    self.message =
+                        Some("nothing for you on your PR yet; prq review <url> drafts a review of it".into());
+                    return Ok(());
+                };
+                self.tab = tab;
                 self.cursor = self
                     .visible()
                     .iter()

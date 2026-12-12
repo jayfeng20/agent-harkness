@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use crate::config::Config;
 use crate::db::{self, Finding, Item, Job, Task};
 use crate::jobs;
-use crate::status::{self, Facts, Role, Status, Tab};
+use crate::status::{self, Draft, Facts, Role, Status, Tab};
 use crate::util::{Ts, ts};
 
 pub struct Row {
@@ -14,7 +14,9 @@ pub struct Row {
     pub items: Vec<Item>,
     pub facts: Facts,
     pub status: Status,
-    pub tab: Tab,
+    pub draft: Option<Draft>,
+    /// `None` when nothing here is for you; such PRs aren't listed.
+    pub tab: Option<Tab>,
     pub me: String,
     /// Every agent run on this task, oldest first.
     pub jobs: Vec<Job>,
@@ -36,7 +38,8 @@ impl Row {
     ) -> Row {
         let facts = Facts::new(&task, &items, &jobs, &me, cfg, now);
         let status = status::status(&facts);
-        let tab = status::tab(facts.role, status);
+        let draft = status::draft(&facts, status);
+        let tab = status::tab(&facts, status, draft);
         let unseen = items
             .iter()
             .enumerate()
@@ -53,6 +56,7 @@ impl Row {
             items,
             facts,
             status,
+            draft,
             tab,
             me,
             jobs,
@@ -71,14 +75,36 @@ impl Row {
     }
 
     pub fn type_label(&self) -> &'static str {
-        match (self.facts.role, self.status) {
-            (_, Status::ReReview) => "re-review",
-            (Role::Reviewer, _) => "review",
-            (Role::Team, _) => "team",
-            (Role::Author, _) => "my PR",
-            (Role::Added, _) => "added",
-            (Role::Involved, _) => "involved",
+        match self.facts.role {
+            Role::Reviewer => "review",
+            Role::Team => "team",
+            Role::Author => "my PR",
+            Role::Added => "added",
+            Role::Involved => "involved",
         }
+    }
+
+    /// Unseen comments and replies, as `2c 1r`. A reply is a later comment in a review thread;
+    /// everything else (conversation comments, review summaries, a thread's first comment) is a
+    /// comment.
+    pub fn new_label(&self) -> String {
+        let (replies, comments): (Vec<&Item>, Vec<&Item>) = self
+            .unseen_items()
+            .into_iter()
+            .partition(|i| i.kind == "review_comment" && !i.extra["reply_to"].is_null());
+        let part = |n: usize, s: &str| (n > 0).then(|| format!("{n}{s}"));
+        [part(comments.len(), "c"), part(replies.len(), "r")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn draft_label(&self) -> String {
+        let kind = self.facts.current_job().map(|j| j.kind.as_str()).unwrap_or("review");
+        self.draft
+            .map(|d| d.label(kind, self.facts.auto_skip.as_ref()))
+            .unwrap_or_default()
     }
 
     /// Activity from others you haven't seen, oldest first.
@@ -90,12 +116,15 @@ impl Row {
         self.unseen.iter().any(|&n| std::ptr::eq(&self.items[n], item))
     }
 
-    /// Who this is from: the latest unseen commenter, else the PR's author.
+    /// Who this is from: the latest comment for you, else the PR's author.
     pub fn from(&self) -> String {
         match self.status {
-            Status::NewReplies(_) | Status::NewComments(_) => {
-                self.unseen_items().last().map(|i| i.author.clone()).unwrap_or_default()
-            }
+            Status::ToAnswer(_) => self
+                .facts
+                .unanswered()
+                .last()
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default(),
             _ if self.facts.role == Role::Author => String::new(),
             _ => self.task.pr.author.clone(),
         }
@@ -105,15 +134,16 @@ impl Row {
     pub fn since(&self) -> Option<Ts> {
         let f = &self.facts;
         match self.status {
-            Status::New | Status::ReReview | Status::Skipped => f.request_at,
-            Status::NewReplies(_) | Status::NewComments(_) => self.unseen_items().first().and_then(|i| ts(&i.at)),
-            Status::Reviewed => f.my_review_at,
-            Status::Done => f.done_at,
-            Status::Queued | Status::Drafting => self.latest_job().and_then(|j| ts(&j.created_at)),
-            Status::DraftReady | Status::Stale | Status::Failed => {
-                self.latest_job().and_then(|j| j.finished_at.as_deref()).and_then(ts)
-            }
-            _ => ts(&self.task.pr.updated_at),
+            Status::New | Status::ReReview | Status::Withdrawn => f.request_at,
+            Status::ToAnswer(_) => f.unanswered().next().map(|(t, _)| *t),
+            Status::Pending => f.my_pending,
+            Status::Done if self.draft.is_some() => self.latest_job().and_then(|j| ts(&j.created_at)),
+            Status::Done => f
+                .done_at
+                .or(f.my_review_at)
+                .or(f.my_last_activity)
+                .or(ts(&self.task.pr.updated_at)),
+            Status::Snoozed => ts(&self.task.pr.updated_at),
         }
     }
 }

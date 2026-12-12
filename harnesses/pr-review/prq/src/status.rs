@@ -1,15 +1,17 @@
-//! Turns what GitHub says about a PR, plus local state, into one status per task.
+//! Turns what GitHub says about a PR, plus local state, into what the queue shows: your part
+//! (`Status`), the agent's draft (`Draft`) and the PR's own state (`pr_state`).
 //!
-//! The rules, for a PR you review:
-//! - A review request opens a cycle; your submitted review closes it.
-//! - Once reviewed, new comments or replies from others show `new replies`.
-//!   New commits alone change nothing; only a new review request reopens the cycle (`re-review`).
-//! - A pending review of yours on GitHub shows `sent` until you submit it there.
+//! A PR is a task only while something needs you: a review request, comments addressed to you,
+//! or a draft you asked for. For a PR you review, a review request opens a cycle and your
+//! submitted review closes it; new commits alone change nothing, and only a new request reopens
+//! it (`re-review`).
+
+use std::collections::HashSet;
 
 use crate::config::Config;
-use crate::db::{Item, Job, Task};
+use crate::db::{Item, Job, Pr, Task};
 use crate::util::{Ts, ago_phrase, ts};
-use crate::watch;
+use crate::watch::{self, SkipReason};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -51,30 +53,21 @@ impl Role {
     }
 }
 
+/// Your part in a task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// Review requested; you haven't reviewed it yet.
     New,
+    /// Your review was requested again after you reviewed.
     ReReview,
-    Queued,
-    Drafting,
-    DraftReady,
-    /// The draft was made for an older head; the author pushed since.
-    Stale,
-    Failed,
-    /// Your review is wanted, but auto-run left it to you (a skip rule, a draft PR, too big).
-    Skipped,
-    Sent,
-    Reviewed,
-    NewReplies(usize),
-    NewComments(usize),
-    CiFailed,
-    ChangesRequested,
-    Approved,
-    Waiting,
-    Fyi,
+    /// Comments addressed to you since you last answered.
+    ToAnswer(usize),
+    /// Your review is pending on GitHub; submit it there.
+    Pending,
     Snoozed,
-    Merged,
-    Closed,
+    /// Your review was requested, then the request was withdrawn before you reviewed.
+    Withdrawn,
+    /// Nothing left for you.
     Done,
 }
 
@@ -83,45 +76,59 @@ impl Status {
         match self {
             Status::New => "new".into(),
             Status::ReReview => "re-review".into(),
-            Status::Queued => "queued".into(),
-            Status::Drafting => "drafting".into(),
-            Status::DraftReady => "draft ready".into(),
-            Status::Stale => "stale".into(),
-            Status::Failed => "failed".into(),
-            Status::Skipped => "skipped".into(),
-            Status::Sent => "sent".into(),
-            Status::Reviewed => "reviewed".into(),
-            Status::NewReplies(n) => format!("new replies ({n})"),
-            Status::NewComments(n) => format!("new comments ({n})"),
-            Status::CiFailed => "ci failed".into(),
-            Status::ChangesRequested => "changes requested".into(),
-            Status::Approved => "approved".into(),
-            Status::Waiting => "waiting".into(),
-            Status::Fyi => "fyi".into(),
+            Status::ToAnswer(n) => format!("to answer ({n})"),
+            Status::Pending => "pending".into(),
             Status::Snoozed => "snoozed".into(),
-            Status::Merged => "merged".into(),
-            Status::Closed => "closed".into(),
+            Status::Withdrawn => "withdrawn".into(),
             Status::Done => "done".into(),
+        }
+    }
+}
+
+/// The agent's draft for the current request or comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draft {
+    /// Auto-run won't draft it (`Facts::auto_skip` says why); `a` still does.
+    Skipped,
+    Queued,
+    Drafting,
+    Ready,
+    /// Made for an older commit; the author pushed since.
+    Stale,
+    Failed,
+}
+
+impl Draft {
+    /// `kind` is the job's (`review`, `re-review` or `reply`).
+    pub fn label(self, kind: &str, skip: Option<&SkipReason>) -> String {
+        let what = match kind {
+            "reply" => "replies",
+            "re-review" => "re-review",
+            _ => "review",
+        };
+        match self {
+            Draft::Skipped => format!("skipped: {}", skip.map(SkipReason::short).unwrap_or("settings")),
+            Draft::Queued => format!("{what} queued"),
+            Draft::Drafting => format!("drafting {what}"),
+            Draft::Ready => format!("{what} ready"),
+            Draft::Stale => format!("{what} stale"),
+            Draft::Failed => format!("{what} failed"),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
-    NeedsYou,
-    Waiting,
-    Fyi,
+    WaitingOnYou,
     Done,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::NeedsYou, Tab::Waiting, Tab::Fyi, Tab::Done];
+    pub const ALL: [Tab; 2] = [Tab::WaitingOnYou, Tab::Done];
 
     pub fn title(self) -> &'static str {
         match self {
-            Tab::NeedsYou => "Needs you",
-            Tab::Waiting => "Waiting on others",
-            Tab::Fyi => "FYI",
+            Tab::WaitingOnYou => "Waiting on you",
             Tab::Done => "Done",
         }
     }
@@ -137,25 +144,28 @@ pub struct Facts {
     pub request_at: Option<Ts>,
     /// Your latest submitted review.
     pub my_review_at: Option<Ts>,
-    pub my_pending: bool,
-    /// Times of comments, replies and reviews with text by others, bots excluded.
-    pub others: Vec<Ts>,
+    /// When you started the pending review you have on GitHub, if any.
+    pub my_pending: Option<Ts>,
+    /// Comments, replies and reviews with text by others (bots excluded) that are addressed to
+    /// you, oldest first, with their authors: on your PR all of them; elsewhere
+    /// replies in threads you've written in, and mentions of you.
+    pub to_you: Vec<(Ts, String)>,
     pub my_last_activity: Option<Ts>,
-    pub ci_failed: bool,
-    pub review_decision: Option<String>,
     pub seen_at: Option<Ts>,
     pub done_at: Option<Ts>,
     pub snooze_until: Option<Ts>,
     pub head_sha: String,
-    /// The latest review job on this task.
+    /// The latest job on this task.
     pub job: Option<JobFacts>,
     /// Why auto-run won't draft this review request, when it would otherwise.
-    pub auto_skip: Option<String>,
+    pub auto_skip: Option<SkipReason>,
     pub now: Ts,
 }
 
 #[derive(Debug, Clone)]
 pub struct JobFacts {
+    /// review | re-review | reply
+    pub kind: String,
     /// queued | running | done | failed
     pub status: String,
     pub head_sha: String,
@@ -198,32 +208,43 @@ impl Facts {
             Role::Team => auto.team_review_requested,
             _ => false,
         };
+        let my_threads: HashSet<&str> = items
+            .iter()
+            .filter(|i| i.kind == "review_comment" && mine(i) && !pending(i))
+            .filter_map(|i| i.extra_str("thread"))
+            .collect();
+        let mut to_you: Vec<(Ts, String)> = items
+            .iter()
+            .filter(talk)
+            .filter(|i| !mine(i) && !cfg.ignores(&i.author) && !pending(i))
+            .filter(|i| {
+                role == Role::Author
+                    || i.extra_str("thread").is_some_and(|t| my_threads.contains(t))
+                    || mentions(&i.body, me)
+            })
+            .filter_map(|i| Some((at(i)?, i.author.clone())))
+            .collect();
+        to_you.sort();
         Facts {
             role,
             state: task.pr.state.clone(),
             requested: task.requested,
             request_at,
             my_review_at,
-            my_pending: reviews().any(|i| mine(i) && pending(i)),
-            others: items
-                .iter()
-                .filter(talk)
-                .filter(|i| !mine(i) && !cfg.ignores(&i.author) && !pending(i))
-                .filter_map(at)
-                .collect(),
+            my_pending: reviews().filter(|i| mine(i) && pending(i)).filter_map(at).max(),
+            to_you,
             my_last_activity: items
                 .iter()
                 .filter(talk)
                 .filter(|i| mine(i) && !pending(i))
                 .filter_map(at)
                 .max(),
-            ci_failed: matches!(task.pr.ci.as_deref(), Some("FAILURE" | "ERROR")),
-            review_decision: task.pr.review_decision.clone(),
             seen_at: task.seen_at.as_deref().and_then(ts),
             done_at: task.done_at.as_deref().and_then(ts),
             snooze_until: task.snooze_until.as_deref().and_then(ts),
             head_sha: task.pr.head_sha.clone(),
             job: jobs.iter().max_by_key(|j| j.id).map(|j| JobFacts {
+                kind: j.kind.clone(),
                 status: j.status.clone(),
                 head_sha: j.head_sha.clone(),
                 created_at: ts(&j.created_at),
@@ -233,30 +254,27 @@ impl Facts {
         }
     }
 
-    /// What the agent drafts here: replies on your own PR when someone's waiting for an answer,
-    /// else a review (of your own PR too, if you ask for one).
+    /// What the agent drafts here: replies on your own PR when comments wait for an answer, else
+    /// a review (of your own PR too, if you ask for one).
     pub fn job_kind(&self) -> &'static str {
         match self.role {
-            Role::Author if self.unanswered().is_some() => "reply",
+            Role::Author if self.unanswered().next().is_some() => "reply",
             _ if self.my_review_at.is_some() => "re-review",
             _ => "review",
         }
     }
 
-    /// The latest job, unless a newer request or your own submitted review has superseded it. On
-    /// your PR, a newer comment from someone else does too: the replies don't answer it.
+    /// The latest job, unless something newer has superseded it: a request, your own submitted
+    /// review, marking the task done, or, for replies, a newer comment they don't answer.
     pub fn current_job(&self) -> Option<&JobFacts> {
-        let mut since = self.request_at.max(self.my_review_at);
-        if self.role == Role::Author {
-            since = since.max(self.others.iter().max().copied());
+        let job = self.job.as_ref()?;
+        let mut since = self.request_at.max(self.my_review_at).max(self.done_at);
+        if job.kind == "reply" {
+            since = since.max(self.to_you.last().map(|(t, _)| *t));
         }
-        self.job
-            .as_ref()
-            .filter(|j| since.is_none_or(|s| j.created_at.is_some_and(|c| c >= s)))
-    }
-
-    fn others_after(&self, t: Option<Ts>) -> usize {
-        self.others.iter().filter(|x| t.is_none_or(|t| **x > t)).count()
+        since
+            .is_none_or(|s| job.created_at.is_some_and(|c| c >= s))
+            .then_some(job)
     }
 
     /// The review cycle is open: requested (again) and not reviewed since.
@@ -277,6 +295,34 @@ impl Facts {
         }
     }
 
+    /// Something here is, or was, for you. Other PRs aren't listed.
+    pub fn is_task(&self) -> bool {
+        self.request_at.is_some()
+            || self.my_review_at.is_some()
+            || self.my_pending.is_some()
+            || !self.to_you.is_empty()
+            || self.job.is_some()
+            || self.done_at.is_some()
+    }
+
+    fn pr_open(&self) -> bool {
+        !matches!(self.state.as_str(), "MERGED" | "CLOSED")
+    }
+
+    fn withdrawn(&self) -> bool {
+        matches!(self.role, Role::Reviewer | Role::Team)
+            && self.request_at.is_some()
+            && self.my_review_at.is_none()
+            && !self.cycle_open()
+    }
+
+    /// Comments addressed to you after you last commented, reviewed or marked the task done.
+    /// Unlike `unseen`, looking at them doesn't answer them.
+    pub fn unanswered(&self) -> impl Iterator<Item = &(Ts, String)> {
+        let since = self.my_last_activity.max(self.my_review_at).max(self.done_at);
+        self.to_you.iter().filter(move |(t, _)| since.is_none_or(|s| *t > s))
+    }
+
     /// Activity is "new" after you last spoke, reviewed, or looked.
     fn unseen_since(&self) -> Option<Ts> {
         let spoke = match self.role {
@@ -286,20 +332,9 @@ impl Facts {
         spoke.max(self.seen_at)
     }
 
-    /// The latest comment from someone else since you last commented or reviewed. Unlike
-    /// `unseen`, looking at the PR doesn't answer it.
-    pub fn unanswered(&self) -> Option<Ts> {
-        let latest = self.others.iter().max().copied()?;
-        (self.my_last_activity.max(self.my_review_at) < Some(latest)).then_some(latest)
-    }
-
     /// You've reviewed, commented or looked at least once.
     pub fn engaged(&self) -> bool {
         self.unseen_since().is_some()
-    }
-
-    pub fn unseen(&self) -> usize {
-        self.others_after(self.unseen_since())
     }
 
     pub fn is_unseen(&self, t: Ts) -> bool {
@@ -307,85 +342,94 @@ impl Facts {
     }
 }
 
+/// `@login` in `body`, as GitHub links it: not inside an email address or a longer login.
+fn mentions(body: &str, login: &str) -> bool {
+    if login.is_empty() {
+        return false;
+    }
+    let body = body.to_lowercase();
+    let needle = format!("@{}", login.to_lowercase());
+    let login_char = |c: char| c.is_alphanumeric() || c == '-';
+    body.match_indices(&needle).any(|(i, _)| {
+        body[..i].chars().next_back().is_none_or(|c| !login_char(c))
+            && body[i + needle.len()..].chars().next().is_none_or(|c| !login_char(c))
+    })
+}
+
 pub fn status(f: &Facts) -> Status {
-    match f.state.as_str() {
-        "MERGED" => return Status::Merged,
-        "CLOSED" => return Status::Closed,
-        _ => {}
-    }
-    if let Some(done) = f.done_at {
-        let reopened = f.others_after(Some(done)) > 0 || f.request_at.is_some_and(|r| r > done);
-        if !reopened {
-            return Status::Done;
-        }
-    }
-    if f.snooze_until.is_some_and(|s| s > f.now) {
-        return Status::Snoozed;
-    }
-    // What you started (a pending review, an agent run) comes before what others did, whatever
-    // your role: you can ask for a draft of any PR, your own included.
-    if f.my_pending {
-        return Status::Sent;
-    }
-    if let Some(j) = f.current_job() {
-        return match j.status.as_str() {
-            "queued" => Status::Queued,
-            "running" => Status::Drafting,
-            "failed" => Status::Failed,
-            _ if j.head_sha != f.head_sha => Status::Stale,
-            _ => Status::DraftReady,
-        };
-    }
-    let unseen = f.unseen();
-    match f.role {
-        r if r.reviews() => {
-            if f.cycle_open() {
-                if f.auto_skip.is_some() {
-                    Status::Skipped
-                } else if f.my_review_at.is_some() {
-                    Status::ReReview
-                } else {
-                    Status::New
-                }
-            } else if f.my_review_at.is_none() {
-                // Reviewer role with no open request and no review: the request was withdrawn.
-                Status::Fyi
-            } else if unseen > 0 {
-                Status::NewReplies(unseen)
-            } else {
-                Status::Reviewed
-            }
-        }
-        Role::Author => {
-            if unseen > 0 {
-                Status::NewComments(unseen)
-            } else if f.ci_failed {
-                Status::CiFailed
-            } else {
-                match f.review_decision.as_deref() {
-                    Some("CHANGES_REQUESTED") => Status::ChangesRequested,
-                    Some("APPROVED") => Status::Approved,
-                    _ => Status::Waiting,
-                }
-            }
-        }
-        _ => {
-            if unseen > 0 {
-                Status::NewReplies(unseen)
-            } else {
-                Status::Fyi
-            }
-        }
+    let open = f.pr_open();
+    // Marking a task done holds until something newer than that needs you.
+    let after_done = |t: Option<Ts>| f.done_at.is_none_or(|d| t.is_some_and(|t| t > d));
+    let to_answer = f.unanswered().count();
+    let yours = if f.my_pending.is_some() {
+        Some(Status::Pending)
+    } else if !open {
+        None
+    } else if f.cycle_open() && after_done(f.request_at) {
+        Some(if f.my_review_at.is_some() {
+            Status::ReReview
+        } else {
+            Status::New
+        })
+    } else if to_answer > 0 {
+        Some(Status::ToAnswer(to_answer))
+    } else {
+        None
+    };
+    match yours {
+        Some(_) if f.snooze_until.is_some_and(|s| s > f.now) => Status::Snoozed,
+        Some(s) => s,
+        None if open && f.withdrawn() => Status::Withdrawn,
+        None => Status::Done,
     }
 }
 
-pub fn tab(role: Role, s: Status) -> Tab {
-    match s {
-        Status::Merged | Status::Closed | Status::Done => Tab::Done,
-        Status::Reviewed | Status::Waiting | Status::Approved | Status::Snoozed => Tab::Waiting,
-        Status::Fyi => Tab::Fyi,
-        Status::New if role == Role::Team => Tab::Fyi,
-        _ => Tab::NeedsYou,
+pub fn draft(f: &Facts, s: Status) -> Option<Draft> {
+    // A draft for a merged or closed PR has nothing left to do.
+    if !f.pr_open() && s != Status::Pending {
+        return None;
+    }
+    if let Some(j) = f.current_job() {
+        return match j.status.as_str() {
+            "queued" => Some(Draft::Queued),
+            "running" => Some(Draft::Drafting),
+            "failed" => Some(Draft::Failed),
+            _ if j.head_sha != f.head_sha => Some(Draft::Stale),
+            // Once sent, the pending review stands for the draft.
+            _ if s == Status::Pending => None,
+            _ => Some(Draft::Ready),
+        };
+    }
+    (matches!(s, Status::New | Status::ReReview) && f.auto_skip.is_some()).then_some(Draft::Skipped)
+}
+
+/// Which list the task is in; `None` if it isn't a task.
+pub fn tab(f: &Facts, s: Status, d: Option<Draft>) -> Option<Tab> {
+    if !f.is_task() {
+        return None;
+    }
+    Some(match s {
+        Status::Pending => Tab::WaitingOnYou,
+        _ if !f.pr_open() => Tab::Done,
+        Status::New | Status::ReReview | Status::ToAnswer(_) | Status::Snoozed => Tab::WaitingOnYou,
+        Status::Withdrawn => Tab::Done,
+        // A draft you asked for on a finished task.
+        Status::Done if d.is_some_and(|d| d != Draft::Skipped) => Tab::WaitingOnYou,
+        Status::Done => Tab::Done,
+    })
+}
+
+/// The PR's own state on GitHub. It's for information only and never moves a task between tabs.
+pub fn pr_state(pr: &Pr) -> &'static str {
+    match (pr.state.as_str(), pr.ci.as_deref(), pr.review_decision.as_deref()) {
+        ("MERGED", ..) => "merged",
+        ("CLOSED", ..) => "closed",
+        _ if pr.is_draft => "draft",
+        (_, Some("FAILURE" | "ERROR"), _) => "ci failed",
+        (_, _, Some("CHANGES_REQUESTED")) => "changes requested",
+        (_, _, Some("APPROVED")) => "approved",
+        (_, Some("PENDING" | "EXPECTED"), _) => "ci running",
+        _ => "",
     }
 }
 
@@ -399,42 +443,27 @@ pub fn reason(f: &Facts, s: Status) -> String {
             when(f.my_review_at),
             when(f.request_at)
         ),
-        Status::Queued => "The agent will start on it shortly.".into(),
-        Status::Drafting => "The agent is reviewing it now.".into(),
-        Status::DraftReady => "The agent's draft is ready: check the comments, then S sends the checked ones.".into(),
-        Status::Stale => "New commits since the draft; a sends it to the agent again.".into(),
-        Status::Failed => "The agent run failed; the Log view says why. a tries again.".into(),
-        Status::Skipped => format!(
-            "Review requested {}; not drafted automatically because {}. a drafts it anyway.",
-            when(f.request_at),
-            f.auto_skip.as_deref().unwrap_or("of your settings")
-        ),
-        Status::Sent => "Your pending review is on GitHub; submit it there to finish.".into(),
-        Status::Reviewed => format!("You reviewed {}; nothing new from others since.", when(f.my_review_at)),
-        Status::NewReplies(n) | Status::NewComments(n) => {
-            format!("{n} new comment(s) or replies since you last reviewed, replied or looked.")
-        }
-        Status::CiFailed => "CI is failing on the latest commit.".into(),
-        Status::ChangesRequested => "A reviewer requested changes.".into(),
-        Status::Approved => "Approved; nothing new since.".into(),
-        Status::Waiting => "Waiting on reviewers.".into(),
-        Status::Fyi => "Nothing needs you here.".into(),
+        Status::ToAnswer(n) => format!("{n} comment(s) for you since you last answered; replying or x clears it."),
+        Status::Pending => "Your pending review is on GitHub; submit it there to finish.".into(),
         Status::Snoozed => format!(
             "Snoozed; back {}.",
             f.snooze_until
                 .map(|t| t.format("%a %H:%M UTC").to_string())
                 .unwrap_or_default()
         ),
-        Status::Merged => "Merged.".into(),
-        Status::Closed => "Closed without merging.".into(),
-        Status::Done => "You marked it done; it comes back if anything new arrives.".into(),
+        Status::Withdrawn => "Your review was requested, then the request was withdrawn.".into(),
+        Status::Done => match f.state.as_str() {
+            "MERGED" => "Merged.".into(),
+            "CLOSED" => "Closed without merging.".into(),
+            _ if f.done_at.is_some() => "You marked it done; it comes back when something new needs you.".into(),
+            _ => "Nothing needs you: you've reviewed or answered everything.".into(),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Pr;
     use serde_json::json;
 
     const ME: &str = "me";
@@ -451,6 +480,7 @@ mod tests {
             pr: Pr {
                 state: "OPEN".into(),
                 created_at: t("01T00:00"),
+                head_sha: "h1".into(),
                 ..Pr::default()
             },
             ..Task::default()
@@ -477,70 +507,101 @@ mod tests {
     }
 
     fn comment(author: &str, at: &str) -> Item {
-        item("review_comment", author, at, json!({}))
+        item("comment", author, at, json!({}))
+    }
+
+    fn in_thread(author: &str, at: &str, thread: &str) -> Item {
+        item("review_comment", author, at, json!({"thread": thread}))
     }
 
     fn head(at: &str) -> Item {
         item("head", "author", at, json!({}))
     }
 
+    fn job(status: &str, head: &str, created: &str) -> Job {
+        Job {
+            id: 1,
+            kind: "review".into(),
+            status: status.into(),
+            head_sha: head.into(),
+            created_at: t(created),
+            ..Job::default()
+        }
+    }
+
+    fn facts(task: &Task, items: &[Item], jobs: &[Job], cfg: &Config) -> Facts {
+        Facts::new(task, items, jobs, ME, cfg, ts(&t("20T00:00")).unwrap())
+    }
+
+    /// Status, draft and tab.
+    fn eval(task: &Task, items: &[Item], jobs: &[Job]) -> (Status, Option<Draft>, Option<Tab>) {
+        let f = facts(task, items, jobs, &Config::default());
+        let s = status(&f);
+        let d = draft(&f, s);
+        (s, d, tab(&f, s, d))
+    }
+
     fn run(task: &Task, items: &[Item]) -> Status {
-        let cfg = Config::default();
-        status(&Facts::new(task, items, &[], ME, &cfg, ts(&t("20T00:00")).unwrap()))
+        eval(task, items, &[]).0
     }
 
     #[test]
     fn reviewer_cycle() {
         let req = requested("02T10:00");
         let base = task("reviewer");
+        assert_eq!(eval(&base, std::slice::from_ref(&req), &[]).2, Some(Tab::WaitingOnYou));
         assert_eq!(run(&base, std::slice::from_ref(&req)), Status::New);
         assert_eq!(
             run(&base, &[req.clone(), review(ME, "02T11:00", "PENDING")]),
-            Status::Sent
+            Status::Pending
         );
 
         let reviewed = Task {
             requested: false,
             ..base.clone()
         };
-        let mut items = vec![req.clone(), review(ME, "02T12:00", "COMMENTED")];
-        assert_eq!(run(&reviewed, &items), Status::Reviewed);
+        let mut items = vec![
+            req.clone(),
+            review(ME, "02T12:00", "COMMENTED"),
+            in_thread(ME, "02T12:00", "T1"),
+        ];
+        assert_eq!(eval(&reviewed, &items, &[]).0, Status::Done);
+        assert_eq!(eval(&reviewed, &items, &[]).2, Some(Tab::Done));
 
-        // New commits alone don't matter.
+        // New commits change nothing, nor do comments that aren't to you.
         items.push(head("03T09:00"));
-        assert_eq!(run(&reviewed, &items), Status::Reviewed);
+        items.push(comment("other", "03T09:10"));
+        items.push(in_thread("author", "03T09:20", "T2"));
+        assert_eq!(run(&reviewed, &items), Status::Done);
 
-        // Replies by others do; bots and my own comments don't.
-        items.push(comment("dependabot[bot]", "03T09:30"));
-        items.push(comment(ME, "03T09:40"));
-        assert_eq!(run(&reviewed, &items), Status::Reviewed);
-        items.push(comment("author", "03T10:00"));
-        items.push(comment("other", "03T10:05"));
-        assert_eq!(run(&reviewed, &items), Status::NewReplies(2));
+        // Replies in your thread are, except from bots; so are mentions.
+        items.push(in_thread("dependabot[bot]", "03T09:30", "T1"));
+        assert_eq!(run(&reviewed, &items), Status::Done);
+        items.push(in_thread("author", "03T10:00", "T1"));
+        items.push(Item {
+            body: "what do you think, @Me?".into(),
+            ..comment("other", "03T10:05")
+        });
+        assert_eq!(run(&reviewed, &items), Status::ToAnswer(2));
 
-        // Looking at them clears it.
+        // Looking doesn't answer them; replying does.
         let seen = Task {
             seen_at: Some(t("03T11:00")),
             ..reviewed.clone()
         };
-        assert_eq!(run(&seen, &items), Status::Reviewed);
+        assert_eq!(run(&seen, &items), Status::ToAnswer(2));
+        items.push(in_thread(ME, "03T12:00", "T1"));
+        assert_eq!(run(&seen, &items), Status::Done);
 
-        // The author asks again: a new cycle.
+        // The author asks again: a new cycle, which reviewing closes.
         items.push(requested("04T08:00"));
-        assert_eq!(
-            run(
-                &Task {
-                    requested: true,
-                    ..seen.clone()
-                },
-                &items
-            ),
-            Status::ReReview
-        );
-
-        // Reviewing again closes it.
+        let asked = Task {
+            requested: true,
+            ..seen.clone()
+        };
+        assert_eq!(run(&asked, &items), Status::ReReview);
         items.push(review(ME, "04T09:00", "APPROVED"));
-        assert_eq!(run(&seen, &items), Status::Reviewed);
+        assert_eq!(run(&seen, &items), Status::Done);
     }
 
     #[test]
@@ -549,69 +610,62 @@ mod tests {
     }
 
     #[test]
-    fn withdrawn_request_is_fyi() {
+    fn withdrawn_requests_are_done() {
         let gone = Task {
             requested: false,
             ..task("reviewer")
         };
-        assert_eq!(run(&gone, &[requested("02T10:00")]), Status::Fyi);
-        assert_eq!(run(&gone, &[]), Status::Fyi);
+        assert_eq!(
+            eval(&gone, &[requested("02T10:00")], &[]),
+            (Status::Withdrawn, None, Some(Tab::Done))
+        );
+        assert_eq!(eval(&gone, &[], &[]).2, None, "never requested: not a task");
     }
 
     #[test]
-    fn team_requests_land_in_fyi_until_worked() {
-        let team = task("team");
-        let s = run(
-            &team,
-            &[item(
-                "requested",
-                "a",
-                "02T10:00",
-                json!({"reviewer": "core", "team": true}),
-            )],
+    fn team_requests_wait_on_you() {
+        let team_req = item("requested", "a", "02T10:00", json!({"reviewer": "core", "team": true}));
+        assert_eq!(
+            eval(&task("team"), &[team_req], &[]),
+            (Status::New, None, Some(Tab::WaitingOnYou))
         );
-        assert_eq!(s, Status::New);
-        assert_eq!(tab(Role::Team, s), Tab::Fyi);
-        assert_eq!(tab(Role::Reviewer, s), Tab::NeedsYou);
     }
 
     #[test]
     fn added_by_hand_opens_a_cycle() {
         let added = task("added");
         assert_eq!(run(&added, &[]), Status::New);
-        assert_eq!(run(&added, &[review(ME, "02T00:00", "COMMENTED")]), Status::Reviewed);
+        assert_eq!(run(&added, &[review(ME, "02T00:00", "COMMENTED")]), Status::Done);
     }
 
     #[test]
-    fn author_view() {
-        let mine = task("author");
-        assert_eq!(run(&mine, &[]), Status::Waiting);
-        let ci = Task {
+    fn my_pr_is_a_task_only_while_comments_wait() {
+        let mine = Task {
             pr: Pr {
                 ci: Some("FAILURE".into()),
-                ..mine.pr.clone()
+                ..task("author").pr
             },
-            ..mine.clone()
+            ..task("author")
         };
-        assert_eq!(run(&ci, &[]), Status::CiFailed);
+        assert_eq!(eval(&mine, &[], &[]).2, None, "nothing to answer: not listed");
         let items = [
             comment("rev", "02T10:00"),
             comment(ME, "02T11:00"),
-            comment("rev", "02T12:00"),
+            in_thread("rev", "02T12:00", "T9"),
+            review("rev", "02T12:00", "CHANGES_REQUESTED"),
         ];
         assert_eq!(
-            run(&ci, &items),
-            Status::NewComments(1),
-            "only what came after my reply"
+            eval(&mine, &items, &[]),
+            (Status::ToAnswer(2), None, Some(Tab::WaitingOnYou)),
+            "only what came after my reply; ci doesn't matter"
         );
-        let approved = Task {
-            pr: Pr {
-                review_decision: Some("APPROVED".into()),
-                ..mine.pr.clone()
-            },
+        let looked = Task {
+            seen_at: Some(t("03T00:00")),
             ..mine.clone()
         };
-        assert_eq!(run(&approved, &[]), Status::Approved);
+        assert_eq!(run(&looked, &items), Status::ToAnswer(2));
+        let answered = [&items[..], &[review(ME, "03T00:00", "COMMENTED")]].concat();
+        assert_eq!(eval(&mine, &answered, &[]), (Status::Done, None, Some(Tab::Done)));
     }
 
     #[test]
@@ -621,20 +675,39 @@ mod tests {
             done_at: Some(t("05T00:00")),
             ..task("reviewer")
         };
-        let mut items = vec![requested("02T10:00"), review(ME, "02T12:00", "COMMENTED")];
-        assert_eq!(run(&reviewed, &items), Status::Done);
-        items.push(comment("author", "06T00:00"));
+        let mut items = vec![
+            requested("02T10:00"),
+            review(ME, "02T12:00", "COMMENTED"),
+            in_thread(ME, "02T12:00", "T1"),
+            in_thread("author", "04T00:00", "T1"),
+        ];
+        assert_eq!(run(&reviewed, &items), Status::Done, "done answers what came before");
+        items.push(comment("other", "06T00:00"));
+        assert_eq!(run(&reviewed, &items), Status::Done, "not to you");
+        items.push(in_thread("author", "06T00:00", "T1"));
         assert_eq!(
             run(&reviewed, &items),
-            Status::NewReplies(1),
-            "new activity reopens a done task"
+            Status::ToAnswer(1),
+            "comes back for something new"
+        );
+
+        // Rejecting a review request holds until you're asked again.
+        let rejected = Task {
+            done_at: Some(t("03T00:00")),
+            ..task("reviewer")
+        };
+        assert_eq!(run(&rejected, &[requested("02T10:00")]), Status::Done);
+        assert_eq!(
+            run(&rejected, &[requested("02T10:00"), requested("04T00:00")]),
+            Status::New
         );
 
         let snoozed = Task {
             snooze_until: Some(t("25T00:00")),
             ..task("reviewer")
         };
-        assert_eq!(run(&snoozed, &[]), Status::Snoozed);
+        assert_eq!(eval(&snoozed, &[], &[]).0, Status::Snoozed);
+        assert_eq!(eval(&snoozed, &[], &[]).2, Some(Tab::WaitingOnYou));
         let woke = Task {
             snooze_until: Some(t("19T00:00")),
             ..task("reviewer")
@@ -642,33 +715,16 @@ mod tests {
         assert_eq!(run(&woke, &[]), Status::New);
     }
 
-    fn with_job(task: &Task, items: &[Item], status: &str, head: &str, created: &str) -> Status {
-        let job = Job {
-            id: 1,
-            status: status.into(),
-            head_sha: head.into(),
-            created_at: t(created),
-            ..Job::default()
-        };
-        let cfg = Config::default();
-        crate::status::status(&Facts::new(task, items, &[job], ME, &cfg, ts(&t("20T00:00")).unwrap()))
-    }
-
     #[test]
     fn drafts_follow_the_job_and_the_head() {
-        let base = Task {
-            pr: Pr {
-                head_sha: "h1".into(),
-                ..task("reviewer").pr
-            },
-            ..task("reviewer")
-        };
+        let base = task("reviewer");
         let req = [requested("02T10:00")];
-        assert_eq!(with_job(&base, &req, "queued", "h1", "02T11:00"), Status::Queued);
-        assert_eq!(with_job(&base, &req, "running", "h1", "02T11:00"), Status::Drafting);
-        assert_eq!(with_job(&base, &req, "failed", "h1", "02T11:00"), Status::Failed);
-        assert_eq!(with_job(&base, &req, "done", "h1", "02T11:00"), Status::DraftReady);
-        assert_eq!(with_job(&base, &req, "done", "h0", "02T11:00"), Status::Stale);
+        let d = |items: &[Item], j: Job| eval(&base, items, &[j]).1;
+        assert_eq!(d(&req, job("queued", "h1", "02T11:00")), Some(Draft::Queued));
+        assert_eq!(d(&req, job("running", "h1", "02T11:00")), Some(Draft::Drafting));
+        assert_eq!(d(&req, job("failed", "h1", "02T11:00")), Some(Draft::Failed));
+        assert_eq!(d(&req, job("done", "h1", "02T11:00")), Some(Draft::Ready));
+        assert_eq!(d(&req, job("done", "h0", "02T11:00")), Some(Draft::Stale));
 
         // A draft from before the latest request belongs to the old cycle.
         let again = [
@@ -676,36 +732,57 @@ mod tests {
             review(ME, "03T00:00", "COMMENTED"),
             requested("04T00:00"),
         ];
-        assert_eq!(with_job(&base, &again, "done", "h1", "02T11:00"), Status::ReReview);
-        assert_eq!(with_job(&base, &again, "done", "h1", "04T01:00"), Status::DraftReady);
+        assert_eq!(d(&again, job("done", "h1", "02T11:00")), None);
+        assert_eq!(d(&again, job("done", "h1", "04T01:00")), Some(Draft::Ready));
 
-        // Asking for a draft on a PR you already reviewed shows it too.
-        let reviewed = [requested("02T10:00"), review(ME, "03T00:00", "COMMENTED")];
+        // Once sent, the pending review stands for it, unless the author pushed since.
+        let sent = [requested("02T10:00"), review(ME, "02T12:00", "PENDING")];
+        assert_eq!(eval(&base, &sent, &[job("done", "h1", "02T11:00")]).1, None);
+        assert_eq!(
+            eval(&base, &sent, &[job("done", "h0", "02T11:00")]).1,
+            Some(Draft::Stale)
+        );
+
+        // A draft you ask for on a finished task puts it back in front of you.
         let done = Task {
             requested: false,
             ..base.clone()
         };
+        let reviewed = [requested("02T10:00"), review(ME, "03T00:00", "COMMENTED")];
         assert_eq!(
-            with_job(&done, &reviewed, "running", "h1", "03T01:00"),
-            Status::Drafting
+            eval(&done, &reviewed, &[job("running", "h1", "03T01:00")]),
+            (Status::Done, Some(Draft::Drafting), Some(Tab::WaitingOnYou))
         );
-        assert_eq!(with_job(&done, &reviewed, "done", "h1", "02T11:00"), Status::Reviewed);
+        assert_eq!(
+            eval(&done, &reviewed, &[job("done", "h1", "02T11:00")]),
+            (Status::Done, None, Some(Tab::Done))
+        );
 
-        // On your own PR too.
-        let mine = Task {
-            role: "author".into(),
+        // Marking it done drops the draft.
+        let dropped = Task {
+            done_at: Some(t("03T00:00")),
             ..base.clone()
         };
-        assert_eq!(with_job(&mine, &[], "done", "h1", "02T11:00"), Status::DraftReady);
+        assert_eq!(
+            eval(&dropped, &req, &[job("done", "h1", "02T11:00")]),
+            (Status::Done, None, Some(Tab::Done))
+        );
 
-        // Sending wins over the draft.
-        let sent = [requested("02T10:00"), review(ME, "02T12:00", "PENDING")];
-        assert_eq!(with_job(&base, &sent, "done", "h1", "02T11:00"), Status::Sent);
+        // Replies are superseded by a newer comment they don't answer.
+        let mine = task("author");
+        let reply = Job {
+            kind: "reply".into(),
+            ..job("done", "h1", "02T11:00")
+        };
+        let asked = [comment("rev", "02T10:00")];
+        assert_eq!(eval(&mine, &asked, std::slice::from_ref(&reply)).1, Some(Draft::Ready));
+        let more = [comment("rev", "02T10:00"), comment("rev", "02T12:00")];
+        assert_eq!(eval(&mine, &more, &[reply]).1, None);
     }
 
     #[test]
     fn auto_run_skips_are_shown() {
-        let draft = Task {
+        let draft_pr = Task {
             pr: Pr {
                 is_draft: true,
                 ..task("reviewer").pr
@@ -713,23 +790,65 @@ mod tests {
             ..task("reviewer")
         };
         let req = [requested("02T10:00")];
-        assert_eq!(run(&draft, &req), Status::Skipped);
+        let (s, d, _) = eval(&draft_pr, &req, &[]);
+        assert_eq!((s, d), (Status::New, Some(Draft::Skipped)));
+        let f = facts(&draft_pr, &req, &[], &Config::default());
+        assert_eq!(d.unwrap().label("review", f.auto_skip.as_ref()), "skipped: draft PR");
+
         let mut cfg = Config::default();
         cfg.auto_run.review_requested = false;
-        let f = Facts::new(&draft, &req, &[], ME, &cfg, ts(&t("20T00:00")).unwrap());
-        assert_eq!(status(&f), Status::New, "with auto-run off nothing is skipped");
+        let f = facts(&draft_pr, &req, &[], &cfg);
+        assert_eq!(draft(&f, status(&f)), None, "with auto-run off nothing is skipped");
     }
 
     #[test]
-    fn merged_wins() {
+    fn merged_is_done() {
         let merged = Task {
             pr: Pr {
                 state: "MERGED".into(),
-                ..Pr::default()
+                ..task("reviewer").pr
             },
             ..task("reviewer")
         };
-        assert_eq!(run(&merged, &[]), Status::Merged);
-        assert_eq!(tab(Role::Reviewer, Status::Merged), Tab::Done);
+        assert_eq!(
+            eval(&merged, &[requested("02T10:00")], &[job("done", "h0", "02T11:00")]),
+            (Status::Done, None, Some(Tab::Done))
+        );
+        assert_eq!(pr_state(&merged.pr), "merged");
+    }
+
+    #[test]
+    fn pr_states() {
+        let pr = |ci: Option<&str>, decision: Option<&str>| Pr {
+            state: "OPEN".into(),
+            ci: ci.map(Into::into),
+            review_decision: decision.map(Into::into),
+            ..Pr::default()
+        };
+        assert_eq!(pr_state(&pr(Some("FAILURE"), Some("APPROVED"))), "ci failed");
+        assert_eq!(
+            pr_state(&pr(Some("SUCCESS"), Some("CHANGES_REQUESTED"))),
+            "changes requested"
+        );
+        assert_eq!(pr_state(&pr(Some("PENDING"), Some("APPROVED"))), "approved");
+        assert_eq!(pr_state(&pr(Some("PENDING"), None)), "ci running");
+        assert_eq!(pr_state(&pr(Some("SUCCESS"), None)), "");
+    }
+
+    #[test]
+    fn mention_rules() {
+        assert!(mentions("@me please look", "me"));
+        assert!(mentions("cc @ME.", "me"));
+        assert!(!mentions("@meg please look", "me"));
+        assert!(!mentions("mail me@me.com", "me"));
+        assert!(!mentions("@me-bot", "me"));
+        assert!(!mentions("anything", ""));
+    }
+
+    #[test]
+    fn draft_labels_name_the_kind() {
+        assert_eq!(Draft::Drafting.label("reply", None), "drafting replies");
+        assert_eq!(Draft::Ready.label("re-review", None), "re-review ready");
+        assert_eq!(Draft::Stale.label("review", None), "review stale");
     }
 }

@@ -12,26 +12,52 @@ use crate::config::{self, Config, Skip};
 use crate::db::{self, Pr};
 use crate::jobs;
 use crate::queue::{self, Row};
-use crate::status::{Role, Status};
+use crate::status::{Draft, Role, Status};
 use crate::sync;
 use crate::util::{Ts, first_line, fmt_ts, now, ts};
 
+/// Why a PR is never drafted automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    Rule,
+    DraftPr,
+    TooBig { lines: i64, max: i64 },
+}
+
+impl SkipReason {
+    /// For the queue's AGENT column.
+    pub fn short(&self) -> &'static str {
+        match self {
+            SkipReason::Rule => "skip rule",
+            SkipReason::DraftPr => "draft PR",
+            SkipReason::TooBig { .. } => "too big",
+        }
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            SkipReason::Rule => write!(f, "a [[skip]] rule matches it"),
+            SkipReason::DraftPr => write!(f, "it's a draft PR"),
+            SkipReason::TooBig { lines, max } => {
+                write!(f, "{lines} changed lines is over max_changed_lines ({max})")
+            }
+        }
+    }
+}
+
 /// Why a PR is never drafted automatically, if it isn't.
-pub fn skip_reason(pr: &Pr, cfg: &Config) -> Option<String> {
+pub fn skip_reason(pr: &Pr, cfg: &Config) -> Option<SkipReason> {
     if cfg.skip.iter().any(|s| matches(s, pr)) {
-        return Some("a [[skip]] rule matches it".into());
+        return Some(SkipReason::Rule);
     }
     if pr.is_draft {
-        return Some("it's a draft PR".into());
+        return Some(SkipReason::DraftPr);
     }
-    let size = pr.additions + pr.deletions;
-    if size > cfg.limits.max_changed_lines {
-        return Some(format!(
-            "{size} changed lines is over max_changed_lines ({})",
-            cfg.limits.max_changed_lines
-        ));
-    }
-    None
+    let lines = pr.additions + pr.deletions;
+    let max = cfg.limits.max_changed_lines;
+    (lines > max).then_some(SkipReason::TooBig { lines, max })
 }
 
 fn matches(s: &Skip, pr: &Pr) -> bool {
@@ -73,20 +99,19 @@ fn wanted(r: &Row, cfg: &Config, since: Ts) -> bool {
     if r.jobs.iter().any(|j| j.active()) {
         return false;
     }
-    match (r.status, f.role) {
-        // On your PR the trigger is an unanswered comment, not the `new comments` status: that
-        // clears when you look, and a glance during the quiet period would cancel the draft. The
-        // statuses listed are the ones with no draft or pending review in the way. Reviewers'
-        // statuses already say `skipped`; here the count of new comments says more.
-        (
-            Status::NewComments(_) | Status::CiFailed | Status::ChangesRequested | Status::Approved | Status::Waiting,
-            Role::Author,
-        ) => a.comments_on_my_pr && after_start(f.unanswered()) && skip_reason(&r.task.pr, cfg).is_none(),
-        _ if !after_start(f.request_at) => false,
-        (Status::New, Role::Reviewer) => a.review_requested,
-        (Status::ReReview, Role::Reviewer) => a.re_review_requested,
-        (Status::New | Status::ReReview, Role::Team) => a.team_review_requested,
-        (Status::Stale, Role::Reviewer | Role::Team) => a.redraft_stale && f.cycle_open(),
+    match (r.status, r.draft, f.role) {
+        // On your PR the trigger is an unanswered comment. Pending and snoozed are other
+        // statuses, and a current draft is `Some`, so neither gets drafted again.
+        (Status::ToAnswer(_), None, Role::Author) => {
+            a.comments_on_my_pr
+                && after_start(f.unanswered().last().map(|(t, _)| *t))
+                && skip_reason(&r.task.pr, cfg).is_none()
+        }
+        (Status::New | Status::ReReview, ..) if !after_start(f.request_at) => false,
+        (Status::New, None, Role::Reviewer) => a.review_requested,
+        (Status::ReReview, None, Role::Reviewer) => a.re_review_requested,
+        (Status::New | Status::ReReview, None, Role::Team) => a.team_review_requested,
+        (Status::New | Status::ReReview, Some(Draft::Stale), Role::Reviewer | Role::Team) => a.redraft_stale,
         _ => false,
     }
 }
@@ -103,6 +128,7 @@ pub fn tick(conn: &Connection, cfg: &Config) -> Result<Vec<String>> {
     };
     let rows = queue::load(conn, cfg, now)?;
     let mut started = vec![];
+    let mut drafting = vec![];
     for d in due(&rows, cfg, now, since) {
         let Some(row) = rows.iter().find(|r| r.task.id == d.task_id) else {
             continue;
@@ -110,8 +136,60 @@ pub fn tick(conn: &Connection, cfg: &Config) -> Result<Vec<String>> {
         let id = jobs::enqueue(conn, &row.task, d.kind)?;
         jobs::spawn(id)?;
         started.push(format!("{} of {} (job {id})", d.kind, row.task.key()));
+        drafting.push(row.task.id);
+    }
+    if cfg.notify {
+        notify_arrivals(conn, &rows, &drafting, since)?;
     }
     Ok(started)
+}
+
+/// When what made this a task arrived: the request, or the latest comment for you.
+fn arrived(r: &Row) -> Option<Ts> {
+    match r.status {
+        Status::New | Status::ReReview => r.facts.request_at,
+        Status::ToAnswer(_) => r.facts.unanswered().last().map(|(t, _)| *t),
+        _ => None,
+    }
+}
+
+/// Tells you about tasks that arrived since prq last told you, and which the agent is now
+/// drafting. Like auto-run, it ignores what arrived before `since`, so the first run doesn't
+/// announce every old request.
+fn notify_arrivals(conn: &Connection, rows: &[Row], drafting: &[i64], since: Ts) -> Result<()> {
+    let mut lines = vec![];
+    for r in rows {
+        let Some(t) = arrived(r).filter(|t| *t >= since) else {
+            continue;
+        };
+        let key = format!("notified:{}", r.task.id);
+        if db::get_meta(conn, &key)?
+            .as_deref()
+            .and_then(ts)
+            .is_some_and(|n| n >= t)
+        {
+            continue;
+        }
+        db::set_meta(conn, &key, &fmt_ts(t))?;
+        let what = match r.status {
+            Status::ToAnswer(n) => format!("{n} comment(s) for you"),
+            Status::ReReview => "Re-review requested".into(),
+            _ => "Review requested".into(),
+        };
+        let and = if drafting.contains(&r.task.id) {
+            " · drafting"
+        } else {
+            ""
+        };
+        lines.push(format!("{what}: {}{and}", r.task.key()));
+    }
+    // A burst (the first sync after a while) gets one notification, not a stack of them.
+    match lines.len() {
+        0 => {}
+        1..=3 => lines.iter().for_each(|l| notify("prq", l)),
+        n => notify("prq", &format!("{n} new tasks are waiting on you")),
+    }
+    Ok(())
 }
 
 /// Only one process starts automatic jobs; it holds this lock for as long as the file stays open.
@@ -369,18 +447,19 @@ mod tests {
         );
         let replied = Job {
             id: 1,
+            kind: "reply".into(),
             status: "done".into(),
             head_sha: "h1".into(),
             created_at: at("04T01:00"),
             ..Job::default()
         };
         let r = mine(vec![replied.clone()], &["04T00:00"]);
-        assert_eq!(r.status, Status::DraftReady);
+        assert_eq!(r.draft, Some(Draft::Ready));
         assert!(due_now(r).is_empty());
         let r = mine(vec![replied], &["04T00:00", "04T02:00"]);
         assert_eq!(
-            r.status,
-            Status::NewComments(2),
+            (r.status, r.draft),
+            (Status::ToAnswer(2), None),
             "a newer comment supersedes the replies"
         );
         assert_eq!(due_now(r).len(), 1);
@@ -397,7 +476,7 @@ mod tests {
             &cfg,
             ts(&at("10T00:00")).unwrap(),
         );
-        assert_eq!(glanced.status, Status::Waiting);
+        assert_eq!(glanced.status, Status::ToAnswer(1));
         assert_eq!(due_now(glanced).len(), 1, "looking at a comment doesn't answer it");
         let quiet = mine(vec![], &[]);
         assert_eq!(
