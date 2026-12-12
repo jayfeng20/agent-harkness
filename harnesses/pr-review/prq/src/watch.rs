@@ -1,19 +1,16 @@
-//! Starts drafts nobody asked for yet: the `[auto_run]` triggers, within `[limits]`. Runs in
-//! `prq watch` (the background service) or, when no service is watching, in the TUI.
+//! Starts drafts nobody asked for yet: the `[auto_run]` triggers, within `[limits]`. The
+//! background service (`daemon.rs`) runs it after each sync.
 
-use std::fs::{File, TryLockError};
 use std::process::Command;
-use std::time::Duration;
 
 use anyhow::Result;
 use rusqlite::Connection;
 
-use crate::config::{self, Config, Skip};
+use crate::config::{Config, Skip};
 use crate::db::{self, Pr};
 use crate::jobs;
 use crate::queue::{self, Row};
 use crate::status::{Draft, Role, Status};
-use crate::sync;
 use crate::util::{Ts, first_line, fmt_ts, now, ts};
 
 /// Why a PR is never drafted automatically.
@@ -136,7 +133,9 @@ pub fn tick(conn: &Connection, cfg: &Config) -> Result<Vec<String>> {
         let Some(row) = rows.iter().find(|r| r.task.id == d.task_id) else {
             continue;
         };
-        let id = jobs::enqueue(conn, &row.task, d.kind)?;
+        let Some(id) = jobs::enqueue(conn, &row.task, d.kind)? else {
+            continue; // You started one since the rows were read.
+        };
         jobs::spawn(id)?;
         started.push(format!("{} of {} (job {id})", d.kind, row.task.key()));
         drafting.push(row.task.id);
@@ -193,63 +192,6 @@ fn notify_arrivals(conn: &Connection, rows: &[Row], drafting: &[i64], since: Ts)
         n => notify("prq", &format!("{n} new tasks are waiting on you")),
     }
     Ok(())
-}
-
-/// Only one process starts automatic jobs; it holds this lock for as long as the file stays open.
-/// Returns `None` if another process holds it.
-pub fn try_lock() -> Result<Option<File>> {
-    let f = lock_file()?;
-    match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
-fn lock_file() -> Result<File> {
-    std::fs::create_dir_all(config::data_dir())?;
-    Ok(File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(config::data_dir().join("watch.lock"))?)
-}
-
-/// `prq watch`: sync and start due drafts every `poll_seconds`, forever. If a TUI is already
-/// watching, waits for it to quit.
-pub fn run_forever() -> Result<()> {
-    let lock = lock_file()?;
-    if lock.try_lock().is_err() {
-        eprintln!("{} another prq is watching; waiting for it to quit", fmt_ts(now()));
-        lock.lock()?;
-    }
-    let conn = db::open(&config::db_path())?;
-    let mut cfg = Config::load()?;
-    eprintln!(
-        "{} watching {} every {}s",
-        fmt_ts(now()),
-        cfg.hosts.join(", "),
-        cfg.poll_seconds
-    );
-    loop {
-        // Re-read the config each round, so edits apply without a restart.
-        match Config::load() {
-            Ok(c) => cfg = c,
-            Err(e) => eprintln!("{} config: {e:#}; keeping the previous one", fmt_ts(now())),
-        }
-        for host in &cfg.hosts {
-            if let Err(e) = sync::sync_host(&conn, host) {
-                eprintln!("{} sync {host}: {e:#}", fmt_ts(now()));
-            }
-        }
-        match tick(&conn, &cfg) {
-            Ok(started) => started
-                .iter()
-                .for_each(|s| eprintln!("{} started a {s}", fmt_ts(now()))),
-            Err(e) => eprintln!("{} auto-run: {e:#}", fmt_ts(now())),
-        }
-        std::thread::sleep(Duration::from_secs(cfg.poll_seconds));
-    }
 }
 
 /// Tells you a job you didn't start in the foreground has finished.

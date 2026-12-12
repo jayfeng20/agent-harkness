@@ -14,7 +14,9 @@ prq sync                                      # fetch once and print the queue
 prq add <PR url>                              # add any PR to review
 prq review <PR url>                           # draft a review now and print it (replies, on your own PR)
 prq send <PR url>                             # send the checked draft comments, after you answer y
-prq service install                           # draft new review requests in the background (macOS)
+prq service install                           # run the background service at login (macOS)
+prq pause                                     # no automatic syncs or drafts until `prq resume`
+prq status                                    # whether the service is running or paused
 prq stats                                     # what the agent cost and how its findings fared
 ```
 
@@ -23,10 +25,11 @@ replies to your reviewers, with fixes as patches you apply yourself. Check, edit
 comment, then `S` sends the checked ones as a pending review once you answer `y`. Only you can
 see a pending review; submit it on GitHub.
 
-New review requests are drafted automatically while the queue is open, or all the time once
-`prq service install` has set up the background watcher (`prq service status` and
-`uninstall` manage it; `prq watch` runs the same loop in the foreground). Only requests that
-arrive after prq first watched are drafted; `a` drafts older ones.
+A background service syncs and drafts new review requests and comments; the queue is its window,
+and the first `prq` offers to install it with launchd. `prq pause` stops the automatic part
+until `prq resume`, which drafts what arrived meanwhile; `prq stop` stops the service until `prq
+start` or the next login. Elsewhere than macOS, run `prq daemon` under your own supervisor. Only
+requests that arrive after prq first ran are drafted; `a` drafts older ones.
 
 Settings go in `~/.config/prq/config.toml`; every key is optional:
 

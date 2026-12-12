@@ -201,28 +201,30 @@ fn draw_list(f: &mut Frame, app: &mut App) {
 }
 
 fn header_line(app: &App) -> Line<'static> {
-    let info = app.sync.lock().unwrap();
+    let info = &app.service;
     let mut spans = vec![
         Span::styled(" prq ", Style::new().fg(Color::Black).bg(Color::Cyan).bold()),
         Span::raw(" "),
         Span::styled(app.logins.join(" "), Style::new().fg(Color::Cyan)),
         Span::styled("  ", DIM),
     ];
-    if info.running {
+    if let Some(e) = &app.service_error {
+        spans.push(Span::styled(
+            format!("service unreachable: {}", truncate(e, 80)),
+            Style::new().fg(Color::Red),
+        ));
+        return Line::from(spans);
+    }
+    if info.syncing {
         spans.push(Span::styled("syncing…", Style::new().fg(Color::Yellow)));
     } else if let Some(t) = app.synced_at {
         spans.push(Span::styled(format!("synced {}", ago_phrase(t, app.now)), DIM));
     } else {
         spans.push(Span::styled("not synced yet", DIM));
     }
-    spans.push(Span::styled(
-        if info.auto_run {
-            "  auto-run on"
-        } else {
-            "  auto-run by the service"
-        },
-        DIM,
-    ));
+    if info.paused {
+        spans.push(Span::styled("  paused (:resume)", Style::new().fg(Color::Yellow)));
+    }
     if app.spent_today > 0.0 {
         spans.push(Span::styled(format!("  agent ${:.2} today", app.spent_today), DIM));
     }

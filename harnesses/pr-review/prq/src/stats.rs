@@ -244,11 +244,11 @@ mod tests {
         let mut sent = add(review, 1, "bug");
         sent.sent_at = Some("2026-03-02T00:00:00Z".into());
         sent.outcome = Some("edited".into());
-        db::update_finding(&conn, &sent).unwrap();
+        db::update_sent(&conn, &sent).unwrap();
         let mut skipped = add(review, 2, "style");
         skipped.post = false;
         skipped.reason = Some("taste".into());
-        db::update_finding(&conn, &skipped).unwrap();
+        db::update_choice(&conn, &skipped).unwrap();
         add(review, 3, "style"); // still checked: no decision yet
         add(reply, 1, "agree");
 
