@@ -45,7 +45,8 @@ addressed to you, or a draft you asked for. Your own PR with nothing to answer i
 Tabs: **Waiting on you** and **Done**. Columns: #, Type, PR, Title, From, Waiting, Status, New,
 Agent, State. Titles are cut at `title_max` (48) characters; expand the row or press `w` to see
 them whole. A header shows the account, the last sync, any sync error, and whether the service
-is paused.
+is paused. `theme` in the config, or `prq --theme`, picks the colours: `default`, `gruvbox-dark` or
+`catppuccin-frappe`.
 
 - `space` expands a task in place: the whole title, why it has its status, and its latest items,
   with ● on anything new since you last looked.

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::tui::theme::Theme;
+
 /// `~/.config/prq/config.toml`. Every field is optional.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -13,6 +15,8 @@ pub struct Config {
     pub poll_seconds: u64,
     /// Titles longer than this are cut in the list; expand a row or press `w` to see them.
     pub title_max: usize,
+    /// The TUI's colours; `prq --theme` overrides it.
+    pub theme: Theme,
     pub snooze_hours: i64,
     /// Comment authors whose activity never makes a task "new" again (bots are always ignored).
     pub ignore_authors: Vec<String>,
@@ -121,6 +125,7 @@ impl Default for Config {
             hosts: vec!["github.com".into()],
             poll_seconds: 60,
             title_max: 48,
+            theme: Theme::Default,
             snooze_hours: 4,
             ignore_authors: vec![],
             notify: true,
@@ -190,6 +195,8 @@ mod tests {
         let c: Config = toml::from_str(example).unwrap();
         assert_eq!(c.skip[0].repo.as_deref(), Some("org/huge-monorepo"));
         assert_eq!(c.clones["org/repo"], "~/code/repo");
+        let c: Config = toml::from_str(r#"theme = "catppuccin-frappe""#).unwrap();
+        assert_eq!(c.theme, Theme::CatppuccinFrappe, "same names as --theme");
     }
 
     #[test]

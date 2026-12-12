@@ -1,3 +1,4 @@
+pub mod theme;
 mod view;
 
 use std::collections::HashSet;
@@ -88,6 +89,7 @@ enum Suspend {
 
 pub struct App {
     pub cfg: Config,
+    pub palette: &'static theme::Palette,
     pub rows: Vec<Row>,
     pub tab: Tab,
     /// Index into `visible()`.
@@ -124,6 +126,7 @@ pub struct App {
 
 pub fn run(cfg: Config) -> Result<()> {
     let mut app = App {
+        palette: cfg.theme.palette(),
         cfg,
         rows: vec![],
         tab: Tab::WaitingOnYou,

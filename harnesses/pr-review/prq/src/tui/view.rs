@@ -4,6 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 
+use super::theme::Palette;
 use super::{App, Mode, Section};
 use crate::db::{Finding, Item, Task};
 use crate::jobs;
@@ -24,50 +25,55 @@ const W_AGENT: usize = 18;
 const W_STATE: usize = 17;
 const GAPS: usize = 9;
 
-const DIM: Style = Style::new().fg(Color::DarkGray);
-const ORANGE: Color = Color::Indexed(208);
+fn fg(c: Color) -> Style {
+    Style::new().fg(c)
+}
+
+/// Popups draw over `Clear`, which resets the background, so they set the theme's again.
+fn base(p: &Palette) -> Style {
+    Style::new().fg(p.fg).bg(p.bg)
+}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    f.render_widget(Block::new().style(base(app.palette)), f.area());
     if app.detail.is_some() {
         draw_detail(f, app);
     } else {
         draw_list(f, app);
     }
     match app.mode {
-        Mode::Help => draw_help(f, app.detail.is_some()),
-        Mode::Stats => draw_stats(f, &app.stats),
+        Mode::Help => draw_help(f, app.palette, app.detail.is_some()),
+        Mode::Stats => draw_stats(f, app.palette, &app.stats),
         Mode::Confirm => draw_confirm(f, app),
         _ => {}
     }
 }
 
-pub fn status_style(s: Status) -> Style {
-    let s0 = Style::new();
+fn status_style(p: &Palette, s: Status) -> Style {
     match s {
-        Status::New => s0.fg(Color::Blue).bold(),
-        Status::ReReview => s0.fg(Color::LightBlue).bold(),
-        Status::ToAnswer(_) => s0.fg(Color::Magenta).bold(),
-        Status::Pending => s0.fg(Color::Cyan),
-        Status::Snoozed | Status::Withdrawn | Status::Done => DIM,
+        Status::New | Status::ReReview => fg(p.info).bold(),
+        Status::ToAnswer(_) => fg(p.scope).bold(),
+        Status::Pending => fg(p.in_progress),
+        Status::Snoozed | Status::Withdrawn | Status::Done => fg(p.faint),
     }
 }
 
-pub fn draft_style(d: Draft) -> Style {
-    let s0 = Style::new();
+fn draft_style(p: &Palette, d: Draft) -> Style {
     match d {
-        Draft::Skipped => s0.fg(Color::Gray),
-        Draft::Queued | Draft::Drafting => s0.fg(Color::Yellow),
-        Draft::Ready => s0.fg(Color::Green).bold(),
-        Draft::Stale => s0.fg(ORANGE),
-        Draft::Failed => s0.fg(Color::Red).bold(),
+        Draft::Skipped => fg(p.muted),
+        Draft::Queued => fg(p.queued),
+        Draft::Drafting => fg(p.in_progress),
+        Draft::Ready => fg(p.completed).bold(),
+        Draft::Stale => fg(p.stale),
+        Draft::Failed => fg(p.failed).bold(),
     }
 }
 
-fn state_style(state: &str) -> Style {
+fn state_style(p: &Palette, state: &str) -> Style {
     match state {
-        "ci failed" | "changes requested" => Style::new().fg(Color::Red),
-        "approved" => Style::new().fg(Color::Green),
-        _ => DIM,
+        "ci failed" | "changes requested" => fg(p.failed),
+        "approved" => fg(p.completed),
+        _ => fg(p.faint),
     }
 }
 
@@ -169,7 +175,7 @@ fn draw_list(f: &mut Frame, app: &mut App) {
     f.render_widget(header_line(app), header);
     f.render_widget(tabs_widget(app), tabs);
     let tw = title_width(app, body.width as usize);
-    f.render_widget(Paragraph::new(columns_line(tw)), cols);
+    f.render_widget(Paragraph::new(columns_line(app.palette, tw)), cols);
 
     let (lines, sel, sel_end) = list_lines(app, tw, body.width as usize);
     if lines.is_empty() {
@@ -178,7 +184,7 @@ fn draw_list(f: &mut Frame, app: &mut App) {
         } else {
             "Nothing matches the filter; Esc clears it."
         };
-        f.render_widget(Paragraph::new(Span::styled(hint, DIM)), body);
+        f.render_widget(Paragraph::new(Span::styled(hint, fg(app.palette.faint))), body);
     } else {
         // Keep the selected row and its expanded children on screen.
         let height = body.height as usize;
@@ -194,45 +200,45 @@ fn draw_list(f: &mut Frame, app: &mut App) {
             *app.list_state.offset_mut() = off;
         }
         app.list_state.select(sel);
-        let list = List::new(lines).highlight_style(Style::new().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD));
+        let list = List::new(lines).highlight_style(Style::new().bg(app.palette.selection).bold());
         f.render_stateful_widget(list, body, &mut app.list_state);
     }
     f.render_widget(footer_line(app), footer);
 }
 
 fn header_line(app: &App) -> Line<'static> {
-    let info = &app.service;
+    let (p, info) = (app.palette, &app.service);
     let mut spans = vec![
-        Span::styled(" prq ", Style::new().fg(Color::Black).bg(Color::Cyan).bold()),
+        Span::styled(" prq ", Style::new().fg(p.on_frame).bg(p.accent).bold()),
         Span::raw(" "),
-        Span::styled(app.logins.join(" "), Style::new().fg(Color::Cyan)),
-        Span::styled("  ", DIM),
+        Span::styled(app.logins.join(" "), fg(p.title)),
+        Span::raw("  "),
     ];
     if let Some(e) = &app.service_error {
         spans.push(Span::styled(
             format!("service unreachable: {}", truncate(e, 80)),
-            Style::new().fg(Color::Red),
+            fg(p.failed),
         ));
         return Line::from(spans);
     }
     if info.syncing {
-        spans.push(Span::styled("syncing…", Style::new().fg(Color::Yellow)));
+        spans.push(Span::styled("syncing…", fg(p.in_progress)));
     } else if let Some(t) = app.synced_at {
-        spans.push(Span::styled(format!("synced {}", ago_phrase(t, app.now)), DIM));
+        spans.push(Span::styled(format!("synced {}", ago_phrase(t, app.now)), fg(p.faint)));
     } else {
-        spans.push(Span::styled("not synced yet", DIM));
+        spans.push(Span::styled("not synced yet", fg(p.faint)));
     }
     if info.paused {
-        spans.push(Span::styled("  paused (:resume)", Style::new().fg(Color::Yellow)));
+        spans.push(Span::styled("  paused (:resume)", fg(p.stale)));
     }
     if app.spent_today > 0.0 {
-        spans.push(Span::styled(format!("  agent ${:.2} today", app.spent_today), DIM));
+        spans.push(Span::styled(
+            format!("  agent ${:.2} today", app.spent_today),
+            fg(p.faint),
+        ));
     }
     if let Some(e) = &info.error {
-        spans.push(Span::styled(
-            format!("  {}", truncate(e, 100)),
-            Style::new().fg(Color::Red),
-        ));
+        spans.push(Span::styled(format!("  {}", truncate(e, 100)), fg(p.failed)));
     }
     Line::from(spans)
 }
@@ -245,13 +251,13 @@ fn tabs_widget(app: &App) -> Tabs<'static> {
     let idx = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
     Tabs::new(titles)
         .select(idx)
-        .style(DIM)
-        .highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan).bold())
+        .style(fg(app.palette.faint))
+        .highlight_style(Style::new().fg(app.palette.on_frame).bg(app.palette.frame).bold())
         .divider("│")
         .padding("", "")
 }
 
-fn columns_line(tw: usize) -> Line<'static> {
+fn columns_line(p: &Palette, tw: usize) -> Line<'static> {
     Line::styled(
         format!(
             "{}{} {} {} {} {} {} {} {} {} {}",
@@ -267,7 +273,7 @@ fn columns_line(tw: usize) -> Line<'static> {
             fit("AGENT", W_AGENT),
             "STATE"
         ),
-        Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD),
+        fg(p.heading).bold(),
     )
 }
 
@@ -291,7 +297,7 @@ fn list_lines(app: &App, tw: usize, width: usize) -> (Vec<ListItem<'static>>, Op
 }
 
 fn row_line(app: &App, n: usize, row: &Row, tw: usize) -> Line<'static> {
-    let t = &row.task;
+    let (p, t) = (app.palette, &row.task);
     let open = app.expanded.contains(&t.id);
     let fresh =
         matches!(row.status, Status::New | Status::ReReview | Status::ToAnswer(_)) || row.draft == Some(Draft::Ready);
@@ -303,35 +309,29 @@ fn row_line(app: &App, n: usize, row: &Row, tw: usize) -> Line<'static> {
     };
     let since = row.since().map(|s| ago(s, app.now)).unwrap_or_default();
     let mut spans = vec![
-        Span::styled(if open { "▾ " } else { "▸ " }, DIM),
-        Span::styled(format!("{} ", fit(&(n + 1).to_string(), W_NUM)), DIM),
-        Span::styled(
-            format!("{} ", fit(row.type_label(), W_TYPE)),
-            Style::new().fg(Color::Gray),
-        ),
-        Span::styled(format!("{} ", fit(&pr_label(t), W_PR)), Style::new().fg(Color::Cyan)),
+        Span::styled(if open { "▾ " } else { "▸ " }, fg(p.faint)),
+        Span::styled(format!("{} ", fit(&(n + 1).to_string(), W_NUM)), fg(p.faint)),
+        Span::styled(format!("{} ", fit(row.type_label(), W_TYPE)), fg(p.muted)),
+        Span::styled(format!("{} ", fit(&pr_label(t), W_PR)), fg(p.title)),
         Span::styled(format!("{} ", fit(&t.pr.title, tw)), title_style),
-        Span::styled(format!("{} ", fit(&row.from(), W_FROM)), Style::new().fg(Color::Gray)),
-        Span::styled(format!("{} ", fit(&since, W_WAIT)), DIM),
+        Span::styled(format!("{} ", fit(&row.from(), W_FROM)), fg(p.muted)),
+        Span::styled(format!("{} ", fit(&since, W_WAIT)), fg(p.faint)),
         Span::styled(
             format!("{} ", fit(&row.status.label(), W_STATUS)),
-            status_style(row.status),
+            status_style(p, row.status),
         ),
-        Span::styled(
-            format!("{} ", fit(&row.new_label(), W_NEW)),
-            Style::new().fg(Color::Magenta),
-        ),
+        Span::styled(format!("{} ", fit(&row.new_label(), W_NEW)), fg(p.scope)),
         Span::styled(
             format!("{} ", fit(&row.draft_label(), W_AGENT)),
-            row.draft.map(draft_style).unwrap_or_default(),
+            row.draft.map(|d| draft_style(p, d)).unwrap_or_default(),
         ),
-        Span::styled(state, state_style(state)),
+        Span::styled(state, state_style(p, state)),
     ];
     if app.cut == Some(t.id) {
         for s in &mut spans {
             s.style = s.style.add_modifier(Modifier::CROSSED_OUT);
         }
-        spans.push(Span::styled("  ✂ cut", Style::new().fg(Color::Yellow)));
+        spans.push(Span::styled("  ✂ cut", fg(p.stale)));
     }
     Line::from(spans)
 }
@@ -340,6 +340,7 @@ fn row_line(app: &App, n: usize, row: &Row, tw: usize) -> Line<'static> {
 /// latest things that happened on the PR.
 fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'static>> {
     const SHOWN: usize = 8;
+    let p = app.palette;
     let indent = " ".repeat(W_MARK + W_NUM + 1 + W_TYPE + 1);
     let avail = width.saturating_sub(indent.len()).max(20);
     let mut lines = vec![];
@@ -354,15 +355,12 @@ fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'stati
     }
     lines.push(Line::from(vec![
         Span::raw(indent.clone()),
-        Span::styled(
-            status::reason(&row.facts, row.status),
-            DIM.add_modifier(Modifier::ITALIC),
-        ),
+        Span::styled(status::reason(&row.facts, row.status), fg(p.faint).italic()),
     ]));
     if let Some(line) = draft_summary(row, app) {
         lines.push(Line::from(vec![
             Span::raw(indent.clone()),
-            Span::styled(line, Style::new().fg(Color::Green)),
+            Span::styled(line, fg(p.completed)),
         ]));
     }
     let items: Vec<&Item> = row.items.iter().collect();
@@ -370,7 +368,7 @@ fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'stati
     if skip > 0 {
         lines.push(Line::from(vec![
             Span::raw(indent.clone()),
-            Span::styled(format!("… {skip} earlier · Enter for everything"), DIM),
+            Span::styled(format!("… {skip} earlier · Enter for everything"), fg(p.faint)),
         ]));
     }
     for item in &items[skip..] {
@@ -379,16 +377,9 @@ fn child_lines(app: &App, row: &Row, tw: usize, width: usize) -> Vec<Line<'stati
         let text = truncate(&item_summary(item, &row.me), avail.saturating_sub(8));
         lines.push(Line::from(vec![
             Span::raw(indent.clone()),
-            Span::styled(if unseen { "● " } else { "  " }, Style::new().fg(Color::Magenta)),
-            Span::styled(format!("{when:>4}  "), DIM),
-            Span::styled(
-                text,
-                if unseen {
-                    Style::new()
-                } else {
-                    Style::new().fg(Color::Gray)
-                },
-            ),
+            Span::styled(if unseen { "● " } else { "  " }, fg(p.scope)),
+            Span::styled(format!("{when:>4}  "), fg(p.faint)),
+            Span::styled(text, if unseen { Style::new() } else { fg(p.muted) }),
         ]));
     }
     lines
@@ -440,54 +431,60 @@ fn draft_summary(row: &Row, app: &App) -> Option<String> {
     })
 }
 
-fn key_hints(pairs: &[(&str, &str)]) -> Line<'static> {
+fn key_hints(p: &Palette, pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = vec![];
     for (k, label) in pairs {
-        spans.push(Span::styled(k.to_string(), Style::new().fg(Color::Cyan)));
-        spans.push(Span::styled(format!(" {label}  "), DIM));
+        spans.push(Span::styled(k.to_string(), fg(p.frame)));
+        spans.push(Span::styled(format!(" {label}  "), fg(p.muted)));
     }
     Line::from(spans)
 }
 
 fn footer_line(app: &App) -> Line<'static> {
+    let p = app.palette;
     match app.mode {
         Mode::Filter => Line::from(vec![
-            Span::styled("/", Style::new().fg(Color::Yellow)),
+            Span::styled("/", fg(p.info)),
             Span::raw(app.input.clone()),
             Span::raw("▏"),
         ]),
         Mode::Command => Line::from(vec![
-            Span::styled(":", Style::new().fg(Color::Yellow)),
+            Span::styled(":", fg(p.accent)),
             Span::raw(app.input.clone()),
             Span::raw("▏"),
         ]),
-        Mode::Reason => reason_prompt(),
+        Mode::Reason => reason_prompt(p),
         _ => match &app.message {
-            Some(m) => Line::styled(m.clone(), Style::new().fg(Color::Yellow)),
-            None => key_hints(&[
-                ("␣", "expand"),
-                ("⏎", "details"),
-                ("a", "agent"),
-                ("S", "send"),
-                ("J/K", "move"),
-                ("dd p", "cut/paste"),
-                ("x", "done"),
-                ("s", "snooze"),
-                ("o", "open"),
-                ("w", "titles"),
-                ("/", "filter"),
-                (":", "command"),
-                ("?", "help"),
-                ("q", "quit"),
-            ]),
+            Some(m) => Line::styled(m.clone(), fg(p.info)),
+            None => key_hints(
+                p,
+                &[
+                    ("␣", "expand"),
+                    ("⏎", "details"),
+                    ("a", "agent"),
+                    ("S", "send"),
+                    ("J/K", "move"),
+                    ("dd p", "cut/paste"),
+                    ("x", "done"),
+                    ("s", "snooze"),
+                    ("o", "open"),
+                    ("w", "titles"),
+                    ("/", "filter"),
+                    (":", "command"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ],
+            ),
         },
     }
 }
 
-fn reason_prompt() -> Line<'static> {
-    let mut l = key_hints(&[("w", "wrong"), ("i", "intentional"), ("n", "not now"), ("t", "taste")]);
-    l.spans
-        .insert(0, Span::styled("Why skip it? ", Style::new().fg(Color::Yellow)));
+fn reason_prompt(p: &Palette) -> Line<'static> {
+    let mut l = key_hints(
+        p,
+        &[("w", "wrong"), ("i", "intentional"), ("n", "not now"), ("t", "taste")],
+    );
+    l.spans.insert(0, Span::styled("Why skip it? ", fg(p.accent)));
     l
 }
 
@@ -505,35 +502,40 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Length(5), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
     let [info, hints] = Layout::horizontal([Constraint::Min(30), Constraint::Length(62)]).areas(head);
 
-    let t = &row.task;
+    let (p, t) = (app.palette, &row.task);
     let label = |k: &str, v: String, style: Style| {
         Line::from(vec![
-            Span::styled(format!("{k:<8}"), Style::new().fg(Color::Yellow)),
+            Span::styled(format!("{k:<8}"), fg(p.accent)),
             Span::styled(v, style),
         ])
     };
     let info_lines = vec![
-        label(
-            "PR:",
-            format!("{}  {}", t.key(), t.pr.url),
-            Style::new().fg(Color::Cyan),
-        ),
+        label("PR:", format!("{}  {}", t.key(), t.pr.url), fg(p.title)),
         label("Author:", t.pr.author.clone(), Style::new()),
         label("Role:", row.type_label().to_string(), Style::new()),
-        label("Status:", row.status.label(), status_style(row.status)),
+        label("Status:", row.status.label(), status_style(p, row.status)),
         label("Title:", t.pr.title.clone(), Style::new().bold()),
     ];
     f.render_widget(Paragraph::new(info_lines), info);
     let hint_rows = vec![
-        key_hints(&[
-            ("<esc>", "back"),
-            ("<1>", "overview"),
-            ("<4>", "activity"),
-            ("<o>", "open"),
-        ]),
-        key_hints(&[("<a>", "agent"), ("<2>", "draft"), ("<5>", "history"), ("<yy>", "copy")]),
-        key_hints(&[("<S>", "send"), ("<3>", "explain"), ("<6>", "log"), ("<c>", "continue")]),
-        key_hints(&[("<tab>", "next section"), ("<j/k>", "scroll"), ("<?>", "help")]),
+        key_hints(
+            p,
+            &[
+                ("<esc>", "back"),
+                ("<1>", "overview"),
+                ("<4>", "activity"),
+                ("<o>", "open"),
+            ],
+        ),
+        key_hints(
+            p,
+            &[("<a>", "agent"), ("<2>", "draft"), ("<5>", "history"), ("<yy>", "copy")],
+        ),
+        key_hints(
+            p,
+            &[("<S>", "send"), ("<3>", "explain"), ("<6>", "log"), ("<c>", "continue")],
+        ),
+        key_hints(p, &[("<tab>", "next section"), ("<j/k>", "scroll"), ("<?>", "help")]),
     ];
     f.render_widget(Paragraph::new(hint_rows), hints);
 
@@ -541,17 +543,14 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     let (text, count, at) = match section {
         Section::Overview => (overview(row, app), None, None),
         Section::Draft => draft(row, app, finding, width),
-        Section::Explanation => explanation(row, width),
+        Section::Explanation => explanation(p, row, width),
         Section::Activity => with_none(activity(row, app)),
         Section::History => with_none(history(row, app)),
-        Section::Log => log(row, width),
+        Section::Log => log(p, row, width),
     };
-    let mut title = vec![Span::styled(
-        format!(" {}", section.title()),
-        Style::new().fg(Color::Cyan).bold(),
-    )];
+    let mut title = vec![Span::styled(format!(" {}", section.title()), fg(p.title).bold())];
     if let Some(n) = count {
-        title.push(Span::styled(format!("({n})"), Style::new().fg(Color::Magenta)));
+        title.push(Span::styled(format!("({n})"), fg(p.scope)));
     }
     title.push(Span::raw(" "));
     let max_scroll = text.lines.len().saturating_sub(1) as u16;
@@ -575,7 +574,7 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     let para = Paragraph::new(text)
         .block(
             Block::bordered()
-                .border_style(Style::new().fg(Color::Cyan))
+                .border_style(fg(p.frame))
                 .title(Line::from(title).centered()),
         )
         .wrap(Wrap { trim: false })
@@ -589,28 +588,32 @@ fn with_none((text, count): (Text<'static>, Option<usize>)) -> (Text<'static>, O
 }
 
 fn crumbs_line(app: &App, t: &Task, section: Section) -> Line<'static> {
-    let tag = |s: String, bg: Color| Span::styled(format!(" {s} "), Style::new().fg(Color::Black).bg(bg));
+    let p = app.palette;
+    let tag = |s: String, bg: Color| Span::styled(format!(" {s} "), Style::new().fg(p.on_frame).bg(bg).bold());
     let mut l = Line::from(vec![
-        tag(app.tab.title().to_lowercase(), Color::Cyan),
+        tag(app.tab.title().to_lowercase(), p.frame),
         Span::raw(" "),
-        tag(t.key(), Color::Cyan),
+        tag(t.key(), p.frame),
         Span::raw(" "),
-        tag(section.title().to_lowercase(), ORANGE),
+        tag(section.title().to_lowercase(), p.accent),
         Span::raw("  "),
     ]);
     if app.mode == Mode::Reason {
-        l.spans.extend(reason_prompt().spans);
+        l.spans.extend(reason_prompt(p).spans);
     } else if let Some(m) = &app.message {
-        l.spans.push(Span::styled(m.clone(), Style::new().fg(Color::Yellow)));
+        l.spans.push(Span::styled(m.clone(), fg(p.info)));
     } else if section == Section::Draft {
         l.spans.extend(
-            key_hints(&[
-                ("j/k", "select"),
-                ("␣", "check"),
-                ("e", "edit"),
-                ("r", "skip with reason"),
-                ("S", "send"),
-            ])
+            key_hints(
+                p,
+                &[
+                    ("j/k", "select"),
+                    ("␣", "check"),
+                    ("e", "edit"),
+                    ("r", "skip with reason"),
+                    ("S", "send"),
+                ],
+            )
             .spans,
         );
     }
@@ -638,6 +641,7 @@ fn draft(
     selected: usize,
     width: usize,
 ) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+    let p = app.palette;
     let mut lines: Vec<Line> = vec![];
     let Some(job) = row.draft_job() else {
         let msg = match row.latest_job() {
@@ -651,7 +655,7 @@ fn draft(
             None => "No draft yet. a asks the agent for one.".into(),
         };
         for l in msg.lines() {
-            lines.push(Line::styled(l.to_string(), DIM));
+            lines.push(Line::styled(l.to_string(), fg(p.faint)));
         }
         return (Text::from(lines), None, None);
     };
@@ -667,20 +671,17 @@ fn draft(
     // selected comment can be scrolled into view.
     let reply = job.kind == "reply";
     if reply {
-        lines.push(Line::styled(
-            "Replies to the comments for you",
-            Style::new().bold().fg(Color::Green),
-        ));
+        lines.push(Line::styled("Replies to the comments for you", fg(p.completed).bold()));
         for l in wrap_lines(out["summary"].as_str().unwrap_or(""), width) {
             lines.push(Line::raw(l));
         }
     } else {
         lines.push(Line::from(vec![
+            Span::styled(v["kind"].as_str().unwrap_or("?").to_string(), fg(p.completed).bold()),
             Span::styled(
-                v["kind"].as_str().unwrap_or("?").to_string(),
-                Style::new().bold().fg(Color::Green),
+                format!(" ({}% sure)", v["confidence"].as_i64().unwrap_or(0)),
+                fg(p.faint),
             ),
-            Span::styled(format!(" ({}% sure)", v["confidence"].as_i64().unwrap_or(0)), DIM),
         ]));
         for l in wrap_lines(v["why"].as_str().unwrap_or(""), width) {
             lines.push(Line::raw(l));
@@ -689,18 +690,18 @@ fn draft(
     let sha = &job.head_sha[..7.min(job.head_sha.len())];
     lines.push(Line::styled(
         format!("{} at {sha} · ${:.2} · {when}", job.kind, job.cost_usd.unwrap_or(0.0)),
-        DIM,
+        fg(p.faint),
     ));
     if job.head_sha != row.task.pr.head_sha {
         let warn = "New commits since this draft. a drafts again; sending still pins comments to the reviewed commit.";
         for l in wrap_lines(warn, width) {
-            lines.push(Line::styled(l, Style::new().fg(ORANGE)));
+            lines.push(Line::styled(l, fg(p.stale)));
         }
     }
     if row.latest_job().is_some_and(|j| j.id != job.id && j.status != "done") {
         lines.push(Line::styled(
             "A newer run is in progress or failed; this is the last finished draft.",
-            DIM,
+            fg(p.faint),
         ));
     }
     lines.push(Line::raw(""));
@@ -720,7 +721,7 @@ fn draft(
         } else {
             "No findings worth a comment."
         };
-        lines.push(Line::styled(none, DIM));
+        lines.push(Line::styled(none, fg(p.faint)));
         lines.push(Line::raw(""));
     }
     for (title, key) in [
@@ -734,7 +735,7 @@ fn draft(
         if list.is_empty() {
             continue;
         }
-        lines.push(Line::styled(title.to_string(), Style::new().fg(Color::Yellow).bold()));
+        lines.push(Line::styled(title.to_string(), fg(p.heading).bold()));
         for x in list {
             for (i, l) in wrap_lines(x.as_str().unwrap_or(""), width.saturating_sub(4))
                 .into_iter()
@@ -746,9 +747,9 @@ fn draft(
         lines.push(Line::raw(""));
     }
     if let Some(s) = out["filtered_out"].as_str().filter(|s| !s.trim().is_empty()) {
-        lines.push(Line::styled("Filtered out", Style::new().fg(Color::Yellow).bold()));
+        lines.push(Line::styled("Filtered out", fg(p.heading).bold()));
         for l in wrap_lines(s, width.saturating_sub(2)) {
-            lines.push(Line::styled(format!("  {l}"), DIM));
+            lines.push(Line::styled(format!("  {l}"), fg(p.faint)));
         }
     }
     (Text::from(lines), Some(row.findings.len()), at)
@@ -756,6 +757,7 @@ fn draft(
 
 /// A finding, or with `reply`, a reply on your own PR (its decision is in `severity`).
 fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &App) -> Vec<Line<'static>> {
+    let p = app.palette;
     let mut lines = vec![];
     let check = if f.sent_at.is_some() {
         "[sent]"
@@ -770,35 +772,29 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
         format!("{}:{}", f.path, f.line)
     };
     let sev = match f.severity.as_str() {
-        "critical" | "bug" => Style::new().fg(Color::Red),
-        "question" | "reply" => Style::new().fg(Color::Magenta),
-        "fix" => Style::new().fg(Color::Green),
-        "no reply" => Style::new().fg(Color::Gray),
-        _ => Style::new().fg(Color::Yellow),
+        "critical" | "bug" => fg(p.failed),
+        "question" | "reply" => fg(p.scope),
+        "fix" => fg(p.completed),
+        "no reply" => fg(p.muted),
+        _ => fg(p.stale),
     };
     let tag = if reply {
         format!("{}  ", f.severity)
     } else {
         format!("{} · {} · {}%  ", f.severity, f.label, f.confidence)
     };
-    let base = if selected {
-        Style::new().bg(Color::Indexed(236))
+    let head = Line::from(vec![
+        Span::styled(if selected { "▶ " } else { "  " }, fg(p.accent)),
+        Span::styled(format!("{check} "), fg(if f.post { p.completed } else { p.faint })),
+        Span::styled(format!("{}. ", f.n), Style::new().bold()),
+        Span::styled(tag, sev),
+        Span::styled(place, fg(p.title)),
+    ]);
+    lines.push(if selected {
+        head.style(Style::new().bg(p.selection))
     } else {
-        Style::new()
-    };
-    lines.push(
-        Line::from(vec![
-            Span::styled(if selected { "▶ " } else { "  " }, Style::new().fg(Color::Cyan)),
-            Span::styled(
-                format!("{check} "),
-                if f.post { Style::new().fg(Color::Green) } else { DIM },
-            ),
-            Span::styled(format!("{}. ", f.n), base.bold()),
-            Span::styled(tag, sev),
-            Span::styled(place, Style::new().fg(Color::Cyan)),
-        ])
-        .style(base),
-    );
+        head
+    });
     let pad = |s: &str, style: Style, lines: &mut Vec<Line<'static>>| {
         for l in wrap_lines(s, width.saturating_sub(6)) {
             lines.push(Line::styled(format!("      {l}"), style));
@@ -808,7 +804,7 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
     // Why no reply is needed is the point of that decision, so it shows unselected too.
     let no_reply = reply && f.severity == "no reply" && f.edited.is_none();
     if selected && !no_reply {
-        pad(&f.detail, Style::new().fg(Color::Gray), &mut lines);
+        pad(&f.detail, fg(p.muted), &mut lines);
     }
     let label = match (reply, f.edited.is_some()) {
         _ if no_reply => "No reply needed:",
@@ -817,19 +813,16 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
         (false, false) => "Comment:",
         (false, true) => "Comment (edited):",
     };
-    lines.push(Line::styled(format!("      {label}"), Style::new().fg(Color::Yellow)));
+    lines.push(Line::styled(format!("      {label}"), fg(p.accent)));
     pad(if no_reply { &f.detail } else { f.body() }, Style::new(), &mut lines);
     if let (true, Some(patch)) = (selected, &f.patch) {
-        lines.push(Line::styled(
-            "      Patch (not applied):",
-            Style::new().fg(Color::Yellow),
-        ));
+        lines.push(Line::styled("      Patch (not applied):", fg(p.accent)));
         for l in patch.lines() {
             let style = match l.chars().next() {
-                Some('+') => Style::new().fg(Color::Green),
-                Some('-') => Style::new().fg(Color::Red),
-                Some('@') => Style::new().fg(Color::Cyan),
-                _ => DIM,
+                Some('+') => fg(p.completed),
+                Some('-') => fg(p.failed),
+                Some('@') => fg(p.info),
+                _ => fg(p.faint),
             };
             lines.push(Line::styled(
                 format!("      {}", truncate(l, width.saturating_sub(6))),
@@ -838,7 +831,7 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
         }
     }
     if let Some(r) = &f.reason {
-        lines.push(Line::styled(format!("      skipped: {r}"), DIM));
+        lines.push(Line::styled(format!("      skipped: {r}"), fg(p.faint)));
     }
     if let Some(s) = f.sent_at.as_deref().and_then(ts) {
         let outcome = f
@@ -848,13 +841,13 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
             .unwrap_or_default();
         lines.push(Line::styled(
             format!("      sent {}{outcome}", ago_phrase(s, app.now)),
-            Style::new().fg(Color::Cyan),
+            fg(p.in_progress),
         ));
     }
     lines
 }
 
-fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+fn explanation(p: &Palette, row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
     let text = row
         .draft_job()
         .and_then(|j| j.output.as_ref())
@@ -864,7 +857,7 @@ fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option
         .into_iter()
         .map(|l| {
             if l.starts_with('#') {
-                Line::styled(l, Style::new().fg(Color::Yellow).bold())
+                Line::styled(l, fg(p.heading).bold())
             } else {
                 Line::raw(l)
             }
@@ -874,7 +867,7 @@ fn explanation(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option
 }
 
 /// Every agent run, then what the latest one did step by step.
-fn log(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
+fn log(p: &Palette, row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {
     let mut lines = vec![];
     for j in row.jobs.iter().rev() {
         let sha = &j.head_sha[..7.min(j.head_sha.len())];
@@ -893,7 +886,7 @@ fn log(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize,
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             format!("Run {} · {}", j.id, jobs::job_dir(j.id).display()),
-            Style::new().fg(Color::Yellow).bold(),
+            fg(p.heading).bold(),
         ));
         for l in jobs::log_lines(j.id) {
             for w in wrap_lines(&l, width) {
@@ -901,12 +894,16 @@ fn log(row: &Row, width: usize) -> (Text<'static>, Option<usize>, Option<(usize,
             }
         }
     } else {
-        lines.push(Line::styled("The agent hasn't run on this PR. a starts it.", DIM));
+        lines.push(Line::styled(
+            "The agent hasn't run on this PR. a starts it.",
+            fg(p.faint),
+        ));
     }
     (Text::from(lines), Some(row.jobs.len()), None)
 }
 
 fn overview(row: &Row, app: &App) -> Text<'static> {
+    let c = app.palette;
     let t = &row.task;
     let p = &t.pr;
     let when = |s: Option<&str>| {
@@ -914,24 +911,19 @@ fn overview(row: &Row, app: &App) -> Text<'static> {
             .map(|x| ago_phrase(x, app.now))
             .unwrap_or_else(|| "-".into())
     };
-    let kv = |k: &str, v: String| {
-        Line::from(vec![
-            Span::styled(format!("{k:<14}"), Style::new().fg(Color::Yellow)),
-            Span::raw(v),
-        ])
-    };
+    let kv = |k: &str, v: String| Line::from(vec![Span::styled(format!("{k:<14}"), fg(c.accent)), Span::raw(v)]);
     let mut lines = vec![
         Line::from(Span::styled(p.title.clone(), Style::new().bold())),
         Line::raw(""),
         Line::from(vec![
-            Span::styled(format!("{:<14}", "Status"), Style::new().fg(Color::Yellow)),
-            Span::styled(row.status.label(), status_style(row.status)),
-            Span::styled(format!("  {}", status::reason(&row.facts, row.status)), DIM),
+            Span::styled(format!("{:<14}", "Status"), fg(c.accent)),
+            Span::styled(row.status.label(), status_style(c, row.status)),
+            Span::styled(format!("  {}", status::reason(&row.facts, row.status)), fg(c.faint)),
         ]),
         Line::from(vec![
-            Span::styled(format!("{:<14}", "Agent"), Style::new().fg(Color::Yellow)),
+            Span::styled(format!("{:<14}", "Agent"), fg(c.accent)),
             match row.draft {
-                Some(d) => Span::styled(row.draft_label(), draft_style(d)),
+                Some(d) => Span::styled(row.draft_label(), draft_style(c, d)),
                 None => Span::raw("-"),
             },
         ]),
@@ -966,7 +958,7 @@ fn overview(row: &Row, app: &App) -> Text<'static> {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             format!("New since you last looked ({})", unseen.len()),
-            Style::new().fg(Color::Magenta).bold(),
+            fg(c.scope).bold(),
         ));
         for i in unseen {
             lines.push(Line::raw(format!("  {}", item_summary(i, &row.me))));
@@ -981,6 +973,7 @@ fn activity(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
         .iter()
         .filter(|i| matches!(i.kind.as_str(), "comment" | "review_comment" | "review"))
         .collect();
+    let p = app.palette;
     let mut lines = vec![];
     for i in &talk {
         let unseen = row.is_unseen(i);
@@ -988,8 +981,8 @@ fn activity(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
             .map(|t| format!("{} ({})", t.format("%Y-%m-%d %H:%M"), ago_phrase(t, app.now)))
             .unwrap_or_default();
         lines.push(Line::from(vec![
-            Span::styled(if unseen { "● " } else { "  " }, Style::new().fg(Color::Magenta)),
-            Span::styled(when, DIM),
+            Span::styled(if unseen { "● " } else { "  " }, fg(p.scope)),
+            Span::styled(when, fg(p.faint)),
             Span::raw("  "),
             Span::styled(head_of(i, &row.me), Style::new().bold()),
         ]));
@@ -999,7 +992,7 @@ fn activity(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
         lines.push(Line::raw(""));
     }
     if talk.is_empty() {
-        lines.push(Line::styled("No comments yet.", DIM));
+        lines.push(Line::styled("No comments yet.", fg(p.faint)));
     }
     (Text::from(lines), Some(talk.len()))
 }
@@ -1015,6 +1008,7 @@ fn head_of(i: &Item, me: &str) -> String {
 
 /// Review requests, pushes, reviews and agent runs, oldest first.
 fn history(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
+    let p = app.palette;
     let mut events: Vec<(String, String, Style)> = row
         .items
         .iter()
@@ -1026,11 +1020,7 @@ fn history(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
             {
                 text.push_str(&format!(" at {}", &c[..7.min(c.len())]));
             }
-            let style = if i.author == row.me {
-                Style::new().fg(Color::Cyan)
-            } else {
-                Style::new()
-            };
+            let style = if i.author == row.me { fg(p.title) } else { Style::new() };
             (i.at.clone(), text, style)
         })
         .collect();
@@ -1044,7 +1034,7 @@ fn history(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
             ),
             s => format!("agent {} run at {sha}: {s}", j.kind),
         };
-        events.push((j.created_at.clone(), text, Style::new().fg(Color::Green)));
+        events.push((j.created_at.clone(), text, fg(p.completed)));
     }
     events.sort_by(|a, b| a.0.cmp(&b.0));
     let mut lines = vec![];
@@ -1053,12 +1043,12 @@ fn history(row: &Row, app: &App) -> (Text<'static>, Option<usize>) {
             .map(|t| format!("{} ({})", t.format("%Y-%m-%d %H:%M"), ago_phrase(t, app.now)))
             .unwrap_or_default();
         lines.push(Line::from(vec![
-            Span::styled(format!("{when:<28}"), DIM),
+            Span::styled(format!("{when:<28}"), fg(p.faint)),
             Span::styled(text.clone(), *style),
         ]));
     }
     if events.is_empty() {
-        lines.push(Line::styled("No review history yet.", DIM));
+        lines.push(Line::styled("No review history yet.", fg(p.faint)));
     }
     (Text::from(lines), Some(events.len()))
 }
@@ -1069,7 +1059,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
-fn draw_stats(f: &mut Frame, rows: &[(String, String)]) {
+fn draw_stats(f: &mut Frame, p: &Palette, rows: &[(String, String)]) {
     let width = f.area().width.saturating_sub(4).min(110);
     let inner = width.saturating_sub(16) as usize;
     let mut lines: Vec<Line> = vec![];
@@ -1078,7 +1068,7 @@ fn draw_stats(f: &mut Frame, rows: &[(String, String)]) {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!(" {:<13}", if i == 0 { label.as_str() } else { "" }),
-                    Style::new().fg(Color::Cyan),
+                    fg(p.accent),
                 ),
                 Span::raw(l),
             ]));
@@ -1087,9 +1077,9 @@ fn draw_stats(f: &mut Frame, rows: &[(String, String)]) {
     let area = centered(f.area(), width, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines).block(
+        Paragraph::new(lines).style(base(p)).block(
             Block::bordered()
-                .border_style(Style::new().fg(Color::Cyan))
+                .border_style(fg(p.frame))
                 .title(Line::from(" Stats ").centered())
                 .title_bottom(Line::from(" any key closes ").centered()),
         ),
@@ -1097,7 +1087,7 @@ fn draw_stats(f: &mut Frame, rows: &[(String, String)]) {
     );
 }
 
-fn draw_help(f: &mut Frame, detail: bool) {
+fn draw_help(f: &mut Frame, p: &Palette, detail: bool) {
     let rows: &[(&str, &str)] = if detail {
         &[
             ("esc q", "back to the list (marks everything here seen)"),
@@ -1142,16 +1132,16 @@ fn draw_help(f: &mut Frame, detail: bool) {
         .iter()
         .map(|(k, v)| {
             Line::from(vec![
-                Span::styled(format!(" {k:<14}"), Style::new().fg(Color::Cyan)),
+                Span::styled(format!(" {k:<14}"), fg(p.frame)),
                 Span::raw(v.to_string()),
             ])
         })
         .collect();
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines).block(
+        Paragraph::new(lines).style(base(p)).block(
             Block::bordered()
-                .border_style(Style::new().fg(Color::Cyan))
+                .border_style(fg(p.frame))
                 .title(Line::from(" Keys ").centered())
                 .title_bottom(Line::from(" any key closes ").centered()),
         ),
@@ -1161,17 +1151,18 @@ fn draw_help(f: &mut Frame, detail: bool) {
 
 fn draw_confirm(f: &mut Frame, app: &App) {
     let Some((question, _)) = &app.confirm else { return };
+    let p = app.palette;
     let lines: Vec<Line> = wrap(question, 56)
         .into_iter()
         .map(|l| Line::from(l).centered())
-        .chain([Line::raw(""), key_hints(&[("y", "yes"), ("n", "no")]).centered()])
+        .chain([Line::raw(""), key_hints(p, &[("y", "yes"), ("n", "no")]).centered()])
         .collect();
     let area = centered(f.area(), 60, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines).block(
+        Paragraph::new(lines).style(base(p)).block(
             Block::bordered()
-                .border_style(Style::new().fg(Color::Yellow))
+                .border_style(fg(p.accent))
                 .title(Line::from(" Confirm ").centered()),
         ),
         area,
