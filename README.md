@@ -48,7 +48,7 @@ commands that read, but `git diff`, `git log` and `git show` can also write a fi
 ```
 /review-pr 412                 # review someone's PR (Claude Code)
 /review-pr https://github.com/org/repo/pull/412 focus on the retry logic
-/respond-to-review 415         # draft replies to the reviews of your own PR
+/respond-to-review 415         # draft replies to the comments addressed to you on a PR
 /learn-rules org/repo          # turn your past rejections into review rules you approve
 ```
 

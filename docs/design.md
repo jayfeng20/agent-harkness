@@ -103,7 +103,7 @@ an open TUI. A lock makes sure only one of them does; the header says which.
 | Review requested from your team | Off |
 | New commits after a draft you haven't sent (`stale`) | Draft again |
 | New comments from others on your PR | Draft replies, with fixes as patches prq never applies |
-| Replies to you on others' PRs, mentions | Listed as `to answer`; drafting them is planned |
+| Replies to you on others' PRs, mentions | Draft replies, checking any "fixed" against the code |
 
 New commits after you've *reviewed* start nothing; only a new review request does. Auto-run counts
 only requests that arrive after prq first watched, so the first start doesn't draft every old
@@ -124,6 +124,7 @@ review_requested      = true
 re_review_requested   = true
 team_review_requested = false
 comments_on_my_pr     = true
+replies_to_me         = true
 redraft_stale         = true
 
 [limits]
@@ -161,16 +162,21 @@ timeout_minutes = 30
   outside the diff, which GitHub rejects inline, go in the review body. Sync later reads the
   submitted review back and records each comment as kept, edited or deleted. If you discard the
   pending review instead, its comments become sendable again.
-- **Replies.** On your own PR, when someone is waiting for an answer, `a` runs
-  `/respond-to-review`; otherwise it reviews your PR, which is handy before asking others. For
-  each open point from others, the agent decides agree, done, disagree, answer or ask you, and
-  drafts the reply. A fix comes as a patch against the head; prq checks it with
+- **Replies.** When comments wait for your answer (on your PR, or replies to you and mentions
+  on others'), `a` runs `/respond-to-review`; on your own PR with nothing to answer it reviews
+  it instead, which is handy before asking others. prq marks the comments it counts as waiting
+  (`to_answer` in the comments file), and for each the agent decides fix, reply, no reply or ask
+  you. On someone else's PR it checks any "fixed" against the code. A `no reply` stays in the
+  task, with why, so you confirm it with `x`. A fix comes as a patch against the head; prq checks it with
   `git apply --check` and saves it in the job folder for you to apply, but never touches your
   branch. `S` sends the checked replies as one pending review: replies to line comments join
   their threads (through GraphQL, since the REST API can't add a thread reply to a pending
   review), and replies to top-level comments go in the review body under a quote. A newer
   comment from someone else supersedes the draft. Auto-run counts a comment as waiting until you
   comment or review, not merely look.
+- **Earlier drafts.** Every run gets the PR's earlier drafts and what you did with each finding
+  (sent, skipped and why, unchecked, and what happened on GitHub), so a re-review doesn't raise
+  again what you rejected, and checks whether what you sent was addressed.
 - **Auth.** Jobs use the agent's own login by default. `prq` removes `ANTHROPIC_API_KEY`
   from the job's environment unless `use_api_key = true`. GitHub access always goes through `gh`,
   on whatever hosts it's logged into; if a host isn't, `prq` asks you to run `gh auth login`.

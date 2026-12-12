@@ -666,7 +666,7 @@ fn draft(
     let reply = job.kind == "reply";
     if reply {
         lines.push(Line::styled(
-            "Replies to your reviewers",
+            "Replies to the comments for you",
             Style::new().bold().fg(Color::Green),
         ));
         for l in wrap_lines(out["summary"].as_str().unwrap_or(""), width) {
@@ -768,9 +768,10 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
         format!("{}:{}", f.path, f.line)
     };
     let sev = match f.severity.as_str() {
-        "critical" | "bug" | "disagree" => Style::new().fg(Color::Red),
-        "question" | "answer" => Style::new().fg(Color::Magenta),
-        "agree" | "done" => Style::new().fg(Color::Green),
+        "critical" | "bug" => Style::new().fg(Color::Red),
+        "question" | "reply" => Style::new().fg(Color::Magenta),
+        "fix" => Style::new().fg(Color::Green),
+        "no reply" => Style::new().fg(Color::Gray),
         _ => Style::new().fg(Color::Yellow),
     };
     let tag = if reply {
@@ -802,17 +803,20 @@ fn finding_lines(f: &Finding, selected: bool, reply: bool, width: usize, app: &A
         }
     };
     pad(&f.claim, Style::new().bold(), &mut lines);
-    if selected {
+    // Why no reply is needed is the point of that decision, so it shows unselected too.
+    let no_reply = reply && f.severity == "no reply" && f.edited.is_none();
+    if selected && !no_reply {
         pad(&f.detail, Style::new().fg(Color::Gray), &mut lines);
     }
     let label = match (reply, f.edited.is_some()) {
+        _ if no_reply => "No reply needed:",
         (true, false) => "Reply:",
         (true, true) => "Reply (edited):",
         (false, false) => "Comment:",
         (false, true) => "Comment (edited):",
     };
     lines.push(Line::styled(format!("      {label}"), Style::new().fg(Color::Yellow)));
-    pad(f.body(), Style::new(), &mut lines);
+    pad(if no_reply { &f.detail } else { f.body() }, Style::new(), &mut lines);
     if let (true, Some(patch)) = (selected, &f.patch) {
         lines.push(Line::styled(
             "      Patch (not applied):",

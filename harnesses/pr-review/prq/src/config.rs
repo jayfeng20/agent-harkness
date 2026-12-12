@@ -38,6 +38,8 @@ pub struct AutoRun {
     pub team_review_requested: bool,
     /// Draft replies when others comment on your PR.
     pub comments_on_my_pr: bool,
+    /// Draft replies to your comments, and to mentions of you, on others' PRs.
+    pub replies_to_me: bool,
     /// The author pushed after a draft you haven't sent yet.
     pub redraft_stale: bool,
 }
@@ -49,6 +51,7 @@ impl Default for AutoRun {
             re_review_requested: true,
             team_review_requested: false,
             comments_on_my_pr: true,
+            replies_to_me: true,
             redraft_stale: true,
         }
     }

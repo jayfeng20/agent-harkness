@@ -15,8 +15,10 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::config::{self, Config};
-use crate::db::{self, Finding, Job, Task};
+use crate::db::{self, Finding, Item, Job, Task};
 use crate::github;
+use crate::stats;
+use crate::status::Facts;
 use crate::util::{fmt_ts, now};
 
 /// What `/review-pr` must return; mirrors the sections of its `verify-findings.md`.
@@ -63,7 +65,7 @@ pub const REVIEW_SCHEMA: &str = r#"{
 pub const REPLY_SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
-    "summary": {"type": "string", "description": "What the reviewers asked for overall, and how many points you agree with"},
+    "summary": {"type": "string", "description": "What the comments ask for overall, and how many need a fix, a reply, nothing, or the user's call"},
     "replies": {
       "type": "array",
       "items": {
@@ -74,11 +76,12 @@ pub const REPLY_SCHEMA: &str = r#"{
           "quote": {"type": "string", "description": "The point, quoted briefly"},
           "path": {"type": "string", "description": "File the point is about, or empty"},
           "line": {"type": "integer", "description": "Line in the PR's version of the file, or 0"},
-          "decision": {"type": "string", "enum": ["agree", "done", "disagree", "answer", "ask you"]},
-          "reply": {"type": "string", "description": "Ready to post, as the author; empty for ask you"},
-          "patch": {"type": "string", "description": "For agree: a unified diff against <head> that git apply accepts; otherwise empty"}
+          "decision": {"type": "string", "enum": ["fix", "reply", "no reply", "ask you"]},
+          "reply": {"type": "string", "description": "Ready to post, as the user; empty for no reply and ask you"},
+          "note": {"type": "string", "description": "For no reply: why nothing is needed (for a 'fixed', what you checked); otherwise empty"},
+          "patch": {"type": "string", "description": "For fix: a unified diff against <head> that git apply accepts; otherwise empty"}
         },
-        "required": ["comment_id", "author", "quote", "path", "line", "decision", "reply", "patch"]
+        "required": ["comment_id", "author", "quote", "path", "line", "decision", "reply", "note", "patch"]
       }
     },
     "questions_for_you": {"type": "array", "items": {"type": "string"}}
@@ -199,7 +202,15 @@ struct Prepared {
     tree: Checkout,
 }
 
-fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: Option<&str>, me: &str) -> String {
+fn prompt(
+    task: &Task,
+    job: &Job,
+    p: &Prepared,
+    dir: &Path,
+    history: Option<&Path>,
+    last_review_commit: Option<&str>,
+    me: &str,
+) -> String {
     let mut notes = vec![
         format!("local clone: {}", p.clone.display()),
         format!(
@@ -216,10 +227,21 @@ fn prompt(task: &Task, job: &Job, p: &Prepared, dir: &Path, last_review_commit: 
             dir.join("comments.json").display()
         ),
     ];
-    if job.kind == "reply" {
+    if let Some(h) = history {
         notes.push(format!(
-            "I'm {me}, the PR's author; each comment in the file has its id, its thread and whether \
-             that's resolved"
+            "earlier drafts on this PR, and what I did with each, are in {}",
+            h.display()
+        ));
+    }
+    if job.kind == "reply" {
+        let who = if task.pr.author == me {
+            "the PR's author"
+        } else {
+            "not the PR's author"
+        };
+        notes.push(format!(
+            "I'm {me}, {who}; each comment in the file has its id, its thread and whether that's \
+             resolved, and the ones waiting for my answer are marked to_answer"
         ));
         return format!("/respond-to-review {} ({})", task.pr.url, notes.join("; "));
     }
@@ -332,8 +354,9 @@ fn prepare(cfg: &Config, task: &Task, dir: &Path) -> Result<Prepared> {
 }
 
 /// The PR's comments, so the agent doesn't repeat them.
-fn write_comments(conn: &Connection, task: &Task, dir: &Path) -> Result<()> {
-    let items = db::items(conn)?.remove(&task.id).unwrap_or_default();
+/// The PR's comments for the agent, so it needn't fetch them. `to_answer` marks the ones prq
+/// counts as waiting for your answer (`Facts::unanswered`), so the agent answers exactly those.
+fn write_comments(items: &[Item], facts: &Facts, dir: &Path) -> Result<()> {
     let comments: Vec<Value> = items
         .iter()
         .filter(|i| matches!(i.kind.as_str(), "comment" | "review_comment" | "review") && !i.body.trim().is_empty())
@@ -341,11 +364,44 @@ fn write_comments(conn: &Connection, task: &Task, dir: &Path) -> Result<()> {
             json!({
                 "id": i.gh_id, "kind": i.kind, "author": i.author, "at": i.at, "path": i.path, "line": i.line,
                 "body": i.body, "thread": i.extra["thread"], "resolved": i.extra["resolved"],
+                "to_answer": facts.unanswered().any(|c| c.gh_id == i.gh_id),
             })
         })
         .collect();
     std::fs::write(dir.join("comments.json"), serde_json::to_string_pretty(&comments)?)?;
     Ok(())
+}
+
+/// Earlier drafts on this task and what you did with each, so a later run doesn't raise again
+/// what you rejected or answer again what you sent. `None` when there are none.
+fn write_history(conn: &Connection, job: &Job, jobs: &[Job], dir: &Path) -> Result<Option<PathBuf>> {
+    let mut findings = db::findings(conn)?;
+    let earlier: Vec<Value> = jobs
+        .iter()
+        .filter(|j| j.id != job.id && j.status == "done")
+        .flat_map(|j| {
+            findings
+                .remove(&j.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |f| (j, f))
+        })
+        .map(|(j, f)| {
+            json!({
+                "draft": j.kind, "commit": j.head_sha, "drafted_at": j.created_at,
+                "severity": f.severity, "label": f.label, "path": f.path, "line": f.line,
+                "claim": f.claim, "comment": f.body(),
+                "decision": stats::decision(&f).unwrap_or("undecided"), "reason": f.reason,
+                "on_github": f.outcome,
+            })
+        })
+        .collect();
+    if earlier.is_empty() {
+        return Ok(None);
+    }
+    let path = dir.join("history.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&earlier)?)?;
+    Ok(Some(path))
 }
 
 /// Runs a queued job to the end and records the result. Errors are stored on the job.
@@ -368,16 +424,17 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
     let prepared = prepare(cfg, &task, &dir)?;
     job.head_sha = prepared.head.clone();
     db::job_checked_out(conn, job.id, &prepared.head, &prepared.clone.to_string_lossy())?;
-    write_comments(conn, &task, &dir)?;
     let me = db::get_meta(conn, &format!("login:{}", task.pr.host))?.unwrap_or_default();
-    let last_review_commit = db::items(conn)?
-        .remove(&task.id)
-        .unwrap_or_default()
-        .into_iter()
+    let items = db::items(conn)?.remove(&task.id).unwrap_or_default();
+    let jobs = db::jobs(conn)?.remove(&task.id).unwrap_or_default();
+    write_comments(&items, &Facts::new(&task, &items, &jobs, &me, cfg, now()), &dir)?;
+    let history = write_history(conn, job, &jobs, &dir)?;
+    let last_review_commit = items
+        .iter()
         .filter(|i| i.kind == "review" && i.author == me && i.extra_str("state") != Some("PENDING"))
-        .filter_map(|i| i.extra_str("commit").map(String::from))
+        .filter_map(|i| i.extra_str("commit"))
         .next_back();
-    let prompt = prompt(&task, job, &prepared, &dir, last_review_commit.as_deref(), &me);
+    let prompt = prompt(&task, job, &prepared, &dir, history.as_deref(), last_review_commit, &me);
     std::fs::write(dir.join("prompt.txt"), &prompt)?;
 
     let mut cmd = Command::new(&cfg.engine.command);
@@ -544,7 +601,8 @@ fn finding_from(f: &Value, job: &Job, n: i64) -> Finding {
 }
 
 /// A reply is stored as a finding, so checking, editing, sending and reading back work the same:
-/// the decision goes in `severity` and the point it answers in `claim`.
+/// the decision goes in `severity`, the point it answers in `claim`, and why no reply is needed,
+/// or whether the patch applies, in `detail`.
 fn reply_from(r: &Value, job: &Job, n: i64, tree: Option<&Path>) -> Finding {
     let s = |k: &str| r[k].as_str().unwrap_or_default().to_string();
     let patch = Some(s("patch")).filter(|p| !p.trim().is_empty());
@@ -557,7 +615,7 @@ fn reply_from(r: &Value, job: &Job, n: i64, tree: Option<&Path>) -> Finding {
             ),
             Err(e) => format!("The patch doesn't apply to {}: {e:#}", short(&job.head_sha)),
         },
-        _ => String::new(),
+        _ => s("note"),
     };
     Finding {
         job_id: job.id,
@@ -569,7 +627,7 @@ fn reply_from(r: &Value, job: &Job, n: i64, tree: Option<&Path>) -> Finding {
         claim: format!("{}: {}", s("author"), s("quote")),
         detail,
         comment: s("reply"),
-        post: !s("reply").trim().is_empty() && s("decision") != "ask you",
+        post: !s("reply").trim().is_empty() && matches!(s("decision").as_str(), "fix" | "reply"),
         reply_to: Some(s("comment_id")).filter(|c| !c.is_empty()),
         patch,
         ..Finding::default()
@@ -701,9 +759,9 @@ mod tests {
         };
         let good = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n";
         let r = json!({"comment_id": "PRRC_1", "author": "rev", "quote": "two?", "path": "a.txt", "line": 2,
-            "decision": "agree", "reply": "Changed it to three.", "patch": good});
+            "decision": "fix", "reply": "Changed it to three.", "patch": good});
         let got = reply_from(&r, &job, 1, Some(&tree));
-        assert_eq!((got.severity.as_str(), got.post), ("agree", true));
+        assert_eq!((got.severity.as_str(), got.post), ("fix", true));
         assert_eq!(
             (got.reply_to.as_deref(), got.claim.as_str()),
             (Some("PRRC_1"), "rev: two?")
@@ -711,15 +769,18 @@ mod tests {
         assert!(got.detail.starts_with("The patch applies to abcdef1"), "{}", got.detail);
         assert_eq!(std::fs::read_to_string(dir.join("patch-1.diff")).unwrap(), good);
 
-        let bad = json!({"decision": "agree", "reply": "x", "patch": good.replace(" one", " uno")});
+        let bad = json!({"decision": "fix", "reply": "x", "patch": good.replace(" one", " uno")});
         assert!(
             reply_from(&bad, &job, 2, Some(&tree))
                 .detail
                 .starts_with("The patch doesn't apply")
         );
-        let ask = json!({"decision": "ask you", "reply": "", "patch": ""});
+        let ask = json!({"decision": "ask you", "reply": "", "note": "", "patch": ""});
         let got = reply_from(&ask, &job, 3, Some(&tree));
         assert!(!got.post && got.patch.is_none() && got.detail.is_empty());
+        let fine = json!({"decision": "no reply", "reply": "", "note": "The check is there now.", "patch": ""});
+        let got = reply_from(&fine, &job, 4, Some(&tree));
+        assert_eq!((got.post, got.detail.as_str()), (false, "The check is there now."));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -746,22 +807,44 @@ mod tests {
                 dir: "/j/tree".into(),
             },
         };
-        let p = prompt(&task, &job, &prepared, Path::new("/j"), Some("old"), "me");
+        let p = prompt(&task, &job, &prepared, Path::new("/j"), None, Some("old"), "me");
         assert!(p.starts_with("/review-pr https://github.com/o/r/pull/1 (local clone: /c;"));
         assert!(p.contains("<base> is origin/main and <head> is new"));
-        assert!(p.contains("git diff old...new"));
+        assert!(p.contains("git diff old...new") && !p.contains("earlier drafts"));
+        let with_history = prompt(
+            &task,
+            &job,
+            &prepared,
+            Path::new("/j"),
+            Some(Path::new("/j/history.json")),
+            None,
+            "me",
+        );
+        assert!(with_history.contains("earlier drafts on this PR, and what I did with each, are in /j/history.json"));
         let first = Job {
             kind: "review".into(),
             ..job
         };
-        assert!(!prompt(&task, &first, &prepared, Path::new("/j"), Some("old"), "me").contains("re-review"));
+        assert!(!prompt(&task, &first, &prepared, Path::new("/j"), None, Some("old"), "me").contains("re-review"));
         let reply = Job {
             kind: "reply".into(),
             ..first
         };
-        let p = prompt(&task, &reply, &prepared, Path::new("/j"), Some("old"), "me");
+        let p = prompt(&task, &reply, &prepared, Path::new("/j"), None, Some("old"), "me");
         assert!(p.starts_with("/respond-to-review https://github.com/o/r/pull/1 ("));
-        assert!(p.contains("I'm me, the PR's author") && !p.contains("re-review"));
+        assert!(
+            p.contains("I'm me, not the PR's author") && p.contains("marked to_answer") && !p.contains("re-review")
+        );
+        let mine = Task {
+            pr: db::Pr {
+                author: "me".into(),
+                ..task.pr.clone()
+            },
+            ..task.clone()
+        };
+        assert!(
+            prompt(&mine, &reply, &prepared, Path::new("/j"), None, None, "me").contains("I'm me, the PR's author")
+        );
     }
 
     #[test]

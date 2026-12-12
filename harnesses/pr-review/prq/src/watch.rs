@@ -100,11 +100,14 @@ fn wanted(r: &Row, cfg: &Config, since: Ts) -> bool {
         return false;
     }
     match (r.status, r.draft, f.role) {
-        // On your PR the trigger is an unanswered comment. Pending and snoozed are other
-        // statuses, and a current draft is `Some`, so neither gets drafted again.
-        (Status::ToAnswer(_), None, Role::Author) => {
-            a.comments_on_my_pr
-                && after_start(f.unanswered().last().map(|(t, _)| *t))
+        // Comments waiting for your answer. Pending and snoozed are other statuses, and a
+        // current draft is `Some`, so neither gets drafted again.
+        (Status::ToAnswer(_), None, role) => {
+            (if role == Role::Author {
+                a.comments_on_my_pr
+            } else {
+                a.replies_to_me
+            }) && after_start(f.unanswered().last().map(|c| c.at))
                 && skip_reason(&r.task.pr, cfg).is_none()
         }
         (Status::New | Status::ReReview, ..) if !after_start(f.request_at) => false,
@@ -148,7 +151,7 @@ pub fn tick(conn: &Connection, cfg: &Config) -> Result<Vec<String>> {
 fn arrived(r: &Row) -> Option<Ts> {
     match r.status {
         Status::New | Status::ReReview => r.facts.request_at,
-        Status::ToAnswer(_) => r.facts.unanswered().last().map(|(t, _)| *t),
+        Status::ToAnswer(_) => r.facts.unanswered().last().map(|c| c.at),
         _ => None,
     }
 }
@@ -485,6 +488,61 @@ mod tests {
             "a on your PR with nothing to answer self-reviews"
         );
         assert!(due_now(quiet).is_empty());
+    }
+
+    #[test]
+    fn replies_to_me_on_others_prs() {
+        let item = |author: &str, when: &str| Item {
+            gh_id: format!("c-{when}"),
+            kind: "review_comment".into(),
+            author: author.into(),
+            at: at(when),
+            body: "fixed".into(),
+            extra: serde_json::json!({"thread": "T1"}),
+            ..Item::default()
+        };
+        let reviewed = |cfg: &Config| {
+            let task = Task {
+                id: 1,
+                role: "reviewer".into(),
+                first_seen: at("01T00:00"),
+                pr: Pr {
+                    head_sha: "h1".into(),
+                    author: "al".into(),
+                    updated_at: at("05T00:00"),
+                    ..Pr::default()
+                },
+                ..Task::default()
+            };
+            let items = vec![item(ME, "04T00:00"), item("al", "05T00:00")];
+            Row::new(
+                task,
+                items,
+                vec![],
+                vec![],
+                ME.into(),
+                cfg,
+                ts(&at("10T00:00")).unwrap(),
+            )
+        };
+        let due_now = |cfg: &Config| {
+            due(
+                &[reviewed(cfg)],
+                cfg,
+                ts(&at("10T00:00")).unwrap(),
+                ts(&at("03T00:00")).unwrap(),
+            )
+        };
+        assert_eq!(
+            due_now(&Config::default()),
+            [Due {
+                task_id: 1,
+                kind: "reply"
+            }]
+        );
+        let mut off = Config::default();
+        off.auto_run.replies_to_me = false;
+        assert!(due_now(&off).is_empty());
     }
 
     #[test]
