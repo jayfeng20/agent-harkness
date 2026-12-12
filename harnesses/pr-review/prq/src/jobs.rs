@@ -127,8 +127,22 @@ pub fn job_dir(id: i64) -> PathBuf {
 }
 
 /// Queues a job on the PR's current head. `kind` is review, re-review or reply (`Facts::job_kind`).
-pub fn enqueue(conn: &Connection, task: &Task, kind: &str) -> Result<i64> {
-    db::create_job(conn, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))
+/// Queues a job unless one is already queued or running for the task; `None` if one is. The
+/// check and the insert are one write transaction, so the service's auto-run and your `a` can't
+/// both start one.
+pub fn enqueue(conn: &Connection, task: &Task, kind: &str) -> Result<Option<i64>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE task_id = ?1 AND status IN ('queued', 'running'))",
+        [task.id],
+        |r| r.get(0),
+    )?;
+    if busy {
+        return Ok(None);
+    }
+    let id = db::create_job(&tx, task.id, kind, &task.pr.head_sha, &fmt_ts(now()))?;
+    tx.commit()?;
+    Ok(Some(id))
 }
 
 /// Runs a queued job in its own process, so it outlives the TUI and the terminal it runs in.
@@ -735,6 +749,23 @@ pub fn log_lines(job_id: i64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_job_at_a_time_per_task() {
+        let conn = db::memory();
+        let pr = db::Pr {
+            repo: "o/r".into(),
+            number: 1,
+            ..db::Pr::default()
+        };
+        let id = db::upsert_task(&conn, &pr, "reviewer", true, "2026-01-01T00:00:00Z").unwrap();
+        let task = db::task(&conn, id).unwrap().unwrap();
+        let first = enqueue(&conn, &task, "review").unwrap();
+        assert!(first.is_some());
+        assert_eq!(enqueue(&conn, &task, "review").unwrap(), None, "one is queued already");
+        conn.execute("UPDATE jobs SET status = 'done'", []).unwrap();
+        assert!(enqueue(&conn, &task, "re-review").unwrap().is_some());
+    }
 
     #[test]
     fn schema_is_valid_json() {

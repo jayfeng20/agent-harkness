@@ -4,33 +4,19 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
-use rusqlite::Connection;
 
-use crate::config::{self, Config};
-use crate::db::{self, Field, Finding};
+use crate::config::Config;
+use crate::daemon::{self, Request, State, View};
+use crate::db::{Field, Finding};
 use crate::jobs;
 use crate::queue::{self, Row};
-use crate::send;
-use crate::stats;
 use crate::status::{Status, Tab};
-use crate::sync;
 use crate::util::{Ts, fmt_ts, now, ts};
-use crate::watch;
-
-#[derive(Default)]
-pub struct SyncInfo {
-    pub running: bool,
-    pub error: Option<String>,
-    /// This window starts automatic drafts. When false, a service (or another window) does.
-    pub auto_run: bool,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -102,7 +88,6 @@ enum Suspend {
 
 pub struct App {
     pub cfg: Config,
-    conn: Connection,
     pub rows: Vec<Row>,
     pub tab: Tab,
     /// Index into `visible()`.
@@ -124,8 +109,10 @@ pub struct App {
     suspend: Option<Suspend>,
     /// Each entry restores the fields one action changed.
     undo: Vec<Vec<(i64, Field)>>,
-    pub sync: Arc<Mutex<SyncInfo>>,
-    sync_now: Sender<()>,
+    /// The service's state, as of the last reload.
+    pub service: State,
+    /// Why the last reload failed: usually that the service stopped.
+    pub service_error: Option<String>,
     pub logins: Vec<String>,
     pub synced_at: Option<Ts>,
     pub spent_today: f64,
@@ -136,12 +123,8 @@ pub struct App {
 }
 
 pub fn run(cfg: Config) -> Result<()> {
-    let conn = db::open(&config::db_path())?;
-    let sync = Arc::new(Mutex::new(SyncInfo::default()));
-    let sync_now = spawn_sync(cfg.clone(), sync.clone());
     let mut app = App {
         cfg,
-        conn,
         rows: vec![],
         tab: Tab::WaitingOnYou,
         cursor: 0,
@@ -158,8 +141,8 @@ pub fn run(cfg: Config) -> Result<()> {
         pending: None,
         suspend: None,
         undo: vec![],
-        sync,
-        sync_now,
+        service: State::default(),
+        service_error: None,
         logins: vec![],
         synced_at: None,
         spent_today: 0.0,
@@ -173,9 +156,10 @@ pub fn run(cfg: Config) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut last_reload = std::time::Instant::now();
         while !app.quit {
-            // Other threads and processes write too; re-read about once a second.
+            // The service and its jobs change things on their own; ask again about once a second.
+            // If it stopped, keep showing the last answer and say so.
             if last_reload.elapsed() > Duration::from_secs(1) {
-                app.reload()?;
+                app.service_error = app.reload().err().map(|e| format!("{e:#}"));
                 last_reload = std::time::Instant::now();
             }
             terminal.draw(|f| view::draw(f, &mut app))?;
@@ -194,7 +178,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 if let Err(e) = r {
                     app.message = Some(format!("error: {e:#}"));
                 }
-                app.reload()?;
+                app.service_error = app.reload().err().map(|e| format!("{e:#}"));
             }
         }
         Ok(())
@@ -203,51 +187,13 @@ pub fn run(cfg: Config) -> Result<()> {
     result
 }
 
-fn spawn_sync(cfg: Config, info: Arc<Mutex<SyncInfo>>) -> Sender<()> {
-    let (tx, rx) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        let conn = match db::open(&config::db_path()) {
-            Ok(c) => c,
-            Err(e) => {
-                info.lock().unwrap().error = Some(format!("{e:#}"));
-                return;
-            }
-        };
-        // Hold the watch lock for as long as the TUI runs, unless `prq watch` already does.
-        let lock = watch::try_lock().ok().flatten();
-        info.lock().unwrap().auto_run = lock.is_some();
-        loop {
-            info.lock().unwrap().running = true;
-            let mut errors: Vec<String> = cfg
-                .hosts
-                .iter()
-                .filter_map(|h| sync::sync_host(&conn, h).err().map(|e| format!("{h}: {e:#}")))
-                .collect();
-            if lock.is_some()
-                && let Err(e) = watch::tick(&conn, &cfg)
-            {
-                errors.push(format!("auto-run: {e:#}"));
-            }
-            {
-                let mut i = info.lock().unwrap();
-                i.running = false;
-                i.error = (!errors.is_empty()).then(|| errors.join("; "));
-            }
-            match rx.recv_timeout(Duration::from_secs(cfg.poll_seconds)) {
-                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        }
-    });
-    tx
-}
-
 impl App {
     fn reload(&mut self) -> Result<()> {
         let keep = self.selected().map(|r| r.task.id);
         self.now = now();
-        self.rows = queue::load(&self.conn, &self.cfg, self.now)?;
-        let meta = |key: String| db::get_meta(&self.conn, &key).ok().flatten();
+        let view: View = daemon::call(&Request::View)?;
+        self.service = view.state;
+        let meta = |key: String| view.data.meta.get(&key).cloned();
         self.logins = self
             .cfg
             .hosts
@@ -261,6 +207,7 @@ impl App {
             .filter_map(|h| meta(format!("synced:{h}")))
             .filter_map(|s| ts(&s))
             .min();
+        self.rows = queue::rows(view.data, &self.cfg, self.now);
         self.spent_today = queue::spent_today(&self.rows, self.now);
         if let Some(id) = keep
             && let Some(pos) = self.visible().iter().position(|&i| self.rows[i].task.id == id)
@@ -335,7 +282,9 @@ impl App {
                     Field::SeenAt(_) => Field::SeenAt(t.seen_at.clone()),
                 },
             ));
-            db::set(&self.conn, *id, field)?;
+        }
+        for (id, field) in changes {
+            daemon::call::<()>(&Request::Set { task_id: id, field })?;
         }
         self.undo.push(inverse);
         self.reload()
@@ -359,7 +308,7 @@ impl App {
             KeyCode::Char('S') => return self.ask_send(),
             KeyCode::Char('c') => return self.continue_in_claude(),
             KeyCode::Char('R') => {
-                let _ = self.sync_now.send(());
+                daemon::call::<()>(&Request::Sync)?;
                 self.message = Some("syncing…".into());
                 return Ok(());
             }
@@ -527,11 +476,9 @@ impl App {
     }
 
     fn save_finding(&mut self, f: &Finding) -> Result<()> {
-        if f.sent_at.is_some() {
-            self.message = Some("already sent; change it on GitHub".into());
-            return Ok(());
-        }
-        db::update_finding(&self.conn, f)?;
+        daemon::call::<()>(&Request::Choose {
+            finding: Box::new(f.clone()),
+        })?;
         self.reload()
     }
 
@@ -585,10 +532,7 @@ impl App {
     fn act(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Send { task_id, job_id } => {
-                let task = db::task(&self.conn, task_id)?.context("task is gone")?;
-                let job = db::job(&self.conn, job_id)?;
-                self.message = Some("sending…".into());
-                let n = send::send(&self.conn, &task, &job)?;
+                let n: usize = daemon::call(&Request::Send { task_id, job_id })?;
                 self.message = Some(format!(
                     "sent {n} comments as a pending review; submit it on GitHub (o opens it)"
                 ));
@@ -603,7 +547,7 @@ impl App {
             self.message = Some("no draft yet; a asks the agent for one".into());
             return Ok(());
         };
-        let n = send::pending(&self.conn, job)?.len();
+        let n = row.findings.iter().filter(|f| f.post && f.sent_at.is_none()).count();
         if n == 0 {
             self.message = Some("nothing is checked to send".into());
             return Ok(());
@@ -627,13 +571,7 @@ impl App {
 
     fn start_job(&mut self) -> Result<()> {
         let Some(row) = self.current() else { return Ok(()) };
-        if row.latest_job().is_some_and(|j| j.active()) {
-            self.message = Some("the agent is already on it".into());
-            return Ok(());
-        }
-        let kind = row.facts.job_kind();
-        let job_id = jobs::enqueue(&self.conn, &row.task, kind)?;
-        jobs::spawn(job_id)?;
+        let kind: String = daemon::call(&Request::Draft { task_id: row.task.id })?;
         self.message = Some(format!("drafting a {kind}; the status changes when it's ready"));
         self.reload()
     }
@@ -732,11 +670,19 @@ impl App {
         match name {
             "q" | "quit" => self.quit = true,
             "sync" => {
-                let _ = self.sync_now.send(());
+                daemon::call::<()>(&Request::Sync)?;
                 self.message = Some("syncing…".into());
             }
+            "pause" => {
+                daemon::call::<()>(&Request::Pause)?;
+                self.message = Some("paused: no automatic syncs or drafts until :resume".into());
+            }
+            "resume" => {
+                daemon::call::<()>(&Request::Resume)?;
+                self.message = Some("resumed; drafting what arrived while paused".into());
+            }
             "add" => {
-                let id = sync::add(&self.conn, arg.trim())?;
+                let id: i64 = daemon::call(&Request::Add { url: arg.trim().into() })?;
                 self.reload()?;
                 let Some(tab) = self.rows.iter().find(|r| r.task.id == id).and_then(|r| r.tab) else {
                     self.message =
@@ -753,11 +699,15 @@ impl App {
             }
             "help" => self.mode = Mode::Help,
             "stats" => {
-                self.stats = stats::report(&self.conn, now())?;
+                self.stats = daemon::call(&Request::Stats)?;
                 self.mode = Mode::Stats;
             }
             "" => {}
-            _ => self.message = Some(format!("unknown command :{name} (try :add <url>, :sync, :stats, :q)")),
+            _ => {
+                self.message = Some(format!(
+                    "unknown command :{name} (try :add <url>, :sync, :pause, :resume, :stats, :q)"
+                ))
+            }
         }
         Ok(())
     }
@@ -833,8 +783,8 @@ impl App {
             self.message = Some("nothing to undo".into());
             return Ok(());
         };
-        for (id, field) in &group {
-            db::set(&self.conn, *id, field)?;
+        for (id, field) in group {
+            daemon::call::<()>(&Request::Set { task_id: id, field })?;
         }
         self.reload()
     }

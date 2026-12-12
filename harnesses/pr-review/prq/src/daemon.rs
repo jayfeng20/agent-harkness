@@ -1,0 +1,281 @@
+//! The background service: it syncs, starts automatic drafts and sends, and the TUI is its
+//! client. The TUI never opens the database: it asks the service what to show and sends what you
+//! do, one JSON line each way over a Unix socket, one connection per request.
+//!
+//! launchd starts the service (`prq service install`), and nothing else does, so checking whether
+//! something answers on the socket is enough to keep a second one from running.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::Connection;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{self, Config};
+use crate::db::{self, Field, Finding};
+use crate::util::{fmt_ts, now};
+use crate::{jobs, queue, send, stats, sync, watch};
+
+/// What a client asks the service for.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// Everything the queue shows, and the service's state: a `View`.
+    View,
+    Status,
+    /// Sync now, even while paused.
+    Sync,
+    Pause,
+    Resume,
+    /// Exit. launchd restarts the service only after a crash, so it stays stopped.
+    Stop,
+    Set {
+        task_id: i64,
+        field: Field,
+    },
+    /// Your choices on a finding (`db::update_choice`).
+    Choose {
+        finding: Box<Finding>,
+    },
+    /// Start a draft now; answers with its kind.
+    Draft {
+        task_id: i64,
+    },
+    /// Send a draft's checked comments as a pending review; answers with how many.
+    Send {
+        task_id: i64,
+        job_id: i64,
+    },
+    /// Add a PR by URL; answers with its task id.
+    Add {
+        url: String,
+    },
+    Stats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct State {
+    /// No automatic syncs or drafts until you resume; what you ask for still runs.
+    pub paused: bool,
+    pub syncing: bool,
+    /// What went wrong in the last round of syncing and auto-run.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct View {
+    pub data: db::Data,
+    pub state: State,
+}
+
+/// Socket paths are limited to about 100 bytes, too few for some data folders, so the socket goes
+/// where tmux and Emacs keep theirs: the runtime folder, else the temp folder, which macOS keeps
+/// per user. `prq service install` copies both variables, so the service and the TUI agree.
+pub fn socket_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("prq.sock")
+}
+
+pub fn running() -> bool {
+    UnixStream::connect(socket_path()).is_ok()
+}
+
+/// Sends one request and returns the service's answer.
+pub fn call<T: DeserializeOwned>(req: &Request) -> Result<T> {
+    let mut stream = UnixStream::connect(socket_path()).context("prq's service isn't running (prq start)")?;
+    serde_json::to_writer(&mut stream, req)?;
+    stream.write_all(b"\n")?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    match serde_json::from_str::<Result<Value, String>>(&line).context("no answer from prq's service")? {
+        Ok(v) => Ok(serde_json::from_value(v)?),
+        Err(e) => Err(anyhow!(e)),
+    }
+}
+
+fn log(msg: &str) {
+    eprintln!("{} {msg}", fmt_ts(now()));
+}
+
+/// Runs the service in the foreground until `prq stop`.
+pub fn run() -> Result<()> {
+    let path = socket_path();
+    if running() {
+        bail!("prq's service is already running");
+    }
+    // Left by a service that died: nothing answers on it.
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
+    // Whoever can connect can send to GitHub as you.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let conn = db::open(&config::db_path())?;
+    let state = Arc::new(Mutex::new(State {
+        paused: db::get_meta(&conn, "paused")?.is_some(),
+        ..State::default()
+    }));
+    let wake = spawn_worker(state.clone());
+    log(&format!("listening on {}", path.display()));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let (state, wake) = (state.clone(), wake.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = serve(stream, &state, &wake) {
+                log(&format!("request: {e:#}"));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Syncs every `poll_seconds` and starts what auto-run says is due, unless paused. `wake` asks for
+/// a sync now, which runs even while paused.
+fn spawn_worker(state: Arc<Mutex<State>>) -> Sender<()> {
+    let (wake, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let conn = match db::open(&config::db_path()) {
+            Ok(c) => c,
+            Err(e) => return log(&format!("database: {e:#}")),
+        };
+        let mut cfg = Config::default();
+        let mut asked = false;
+        loop {
+            // Re-read the config each round, so edits apply without a restart.
+            match Config::load() {
+                Ok(c) => cfg = c,
+                Err(e) => log(&format!("config: {e:#}; keeping the previous one")),
+            }
+            let paused = state.lock().unwrap().paused;
+            // Even while paused, so a draft whose runner died doesn't show as drafting forever.
+            let reaped = db::jobs(&conn)
+                .and_then(|js| jobs::reap_orphans(&conn, &js.into_values().flatten().collect::<Vec<_>>()));
+            if let Err(e) = reaped {
+                log(&format!("ending dead jobs: {e:#}"));
+            }
+            if asked || !paused {
+                state.lock().unwrap().syncing = true;
+                let errors = round(&conn, &cfg, paused);
+                let mut s = state.lock().unwrap();
+                s.syncing = false;
+                s.error = (!errors.is_empty()).then(|| errors.join("; "));
+            }
+            asked = match rx.recv_timeout(Duration::from_secs(cfg.poll_seconds)) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+        }
+    });
+    wake
+}
+
+/// One sync of every host, then auto-run unless paused. Returns what failed.
+fn round(conn: &Connection, cfg: &Config, paused: bool) -> Vec<String> {
+    let mut errors: Vec<String> = cfg
+        .hosts
+        .iter()
+        .filter_map(|h| sync::sync_host(conn, h).err().map(|e| format!("{h}: {e:#}")))
+        .collect();
+    if !paused {
+        match watch::tick(conn, cfg) {
+            Ok(started) => started.iter().for_each(|s| log(&format!("started a {s}"))),
+            Err(e) => errors.push(format!("auto-run: {e:#}")),
+        }
+    }
+    errors.iter().for_each(|e| log(e));
+    errors
+}
+
+fn serve(stream: UnixStream, state: &Mutex<State>, wake: &Sender<()>) -> Result<()> {
+    let mut line = String::new();
+    // `running()` connects and hangs up without asking anything.
+    if BufReader::new(&stream).read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    let req: Request = serde_json::from_str(&line)?;
+    let stop = matches!(req, Request::Stop);
+    let reply = handle(req, state, wake).map_err(|e| format!("{e:#}"));
+    serde_json::to_writer(&stream, &reply)?;
+    (&stream).write_all(b"\n")?;
+    if stop {
+        log("stopping");
+        let _ = std::fs::remove_file(socket_path());
+        // Jobs run in their own processes and finish on their own.
+        std::process::exit(0);
+    }
+    Ok(())
+}
+
+fn handle(req: Request, state: &Mutex<State>, wake: &Sender<()>) -> Result<Value> {
+    let conn = db::open(&config::db_path())?;
+    let set_paused = |paused: bool| -> Result<()> {
+        match paused {
+            true => db::set_meta(&conn, "paused", "1")?,
+            false => db::delete_meta(&conn, "paused")?,
+        }
+        state.lock().unwrap().paused = paused;
+        Ok(())
+    };
+    Ok(match req {
+        Request::View => json!(View {
+            data: db::data(&conn)?,
+            state: state.lock().unwrap().clone(),
+        }),
+        Request::Status => json!(state.lock().unwrap().clone()),
+        Request::Sync => json!(wake.send(())?),
+        Request::Pause => json!(set_paused(true)?),
+        Request::Resume => {
+            set_paused(false)?;
+            // Catch up now: anything that arrived while paused is drafted, within the limits.
+            json!(wake.send(())?)
+        }
+        Request::Stop => Value::Null,
+        Request::Set { task_id, field } => json!(db::set(&conn, task_id, &field)?),
+        Request::Choose { finding } => json!(db::update_choice(&conn, &finding)?),
+        Request::Draft { task_id } => {
+            let cfg = Config::load()?;
+            let row = queue::load(&conn, &cfg, now())?
+                .into_iter()
+                .find(|r| r.task.id == task_id)
+                .context("task is gone")?;
+            let kind = row.facts.job_kind();
+            let id = jobs::enqueue(&conn, &row.task, kind)?.context("the agent is already on it")?;
+            jobs::spawn(id)?;
+            json!(kind)
+        }
+        Request::Send { task_id, job_id } => {
+            let task = db::task(&conn, task_id)?.context("task is gone")?;
+            json!(send::send(&conn, &task, &db::job(&conn, job_id)?)?)
+        }
+        Request::Add { url } => json!(sync::add(&conn, &url)?),
+        Request::Stats => json!(stats::report(&conn, now())?),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_one_json_line() {
+        let r = serde_json::to_string(&Request::Set {
+            task_id: 3,
+            field: Field::DoneAt(None),
+        })
+        .unwrap();
+        assert_eq!(r, r#"{"op":"set","task_id":3,"field":{"DoneAt":null}}"#);
+        let back: Request = serde_json::from_str(&r).unwrap();
+        assert!(matches!(back, Request::Set { task_id: 3, .. }));
+        let err: Result<Value, String> = Err("nope".into());
+        assert_eq!(serde_json::to_string(&err).unwrap(), r#"{"Err":"nope"}"#);
+    }
+}

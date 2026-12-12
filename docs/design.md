@@ -17,7 +17,7 @@ user's explicit yes.
 |---|---|---|
 | `global-rules/AGENTS.md` | Rules for every project (public) | done |
 | `harnesses/pr-review/` skills | `/review-pr`, `/respond-to-review`, `/learn-rules` | done |
-| `harnesses/pr-review/prq/` | One Rust binary: TUI, background watcher, CLI | done (M2–M7) |
+| `harnesses/pr-review/prq/` | One Rust binary: TUI, background service, CLI | done (M2–M7) |
 
 Skills do judgment (reviewing, drafting replies, proposing rules). `prq` does everything
 that needs no judgment and costs no tokens: building the queue, storing findings and decisions,
@@ -27,7 +27,7 @@ sending to GitHub, merging rules.
 
 1. Keep `prq` open in a terminal tab. The **Waiting on you** tab lists everything that needs
    you: review requests, re-reviews, and comments addressed to you, in your order.
-2. When one arrives, you get a notification, and the watcher runs the matching job in the
+2. When one arrives, you get a notification, and the service runs the matching job in the
    background. The agent column moves `review queued` → `drafting review` → `review ready`.
 3. Open an item: the PR explanation and numbered draft comments are already there. Toggle,
    edit or reject each comment with keys.
@@ -44,7 +44,8 @@ addressed to you, or a draft you asked for. Your own PR with nothing to answer i
 
 Tabs: **Waiting on you** and **Done**. Columns: #, Type, PR, Title, From, Waiting, Status, New,
 Agent, State. Titles are cut at `title_max` (48) characters; expand the row or press `w` to see
-them whole. A header shows the account, the last sync and any sync error.
+them whole. A header shows the account, the last sync, any sync error, and whether the service
+is paused.
 
 - `space` expands a task in place: the whole title, why it has its status, and its latest items,
   with ● on anything new since you last looked.
@@ -83,18 +84,34 @@ A task is **done** when you've submitted your review or answered, marked it done
 | `o`, `yy` | Open in browser, copy link |
 | `x`, `s` | Done, snooze |
 | `R`, `/`, `?`, `q` | Sync now, filter, help, quit |
-| `:add <url>`, `:sync` | Add any PR to review, sync |
+| `:add <url>`, `:sync`, `:pause`, `:resume` | Add any PR to review, sync, pause or resume the service |
 | `j`/`k`, `space`, `e`, `r` (in a draft) | Select a comment, check or uncheck it for sending, edit it in `$EDITOR`, skip it with a reason: **w**rong, **i**ntentional, **n**ot now, **t**aste |
 | `S` | Send checked comments as a pending review, only after a `y` to the confirmation prompt |
 | `a`, `c` | Run the agent now, continue its session in Claude Code (`claude --resume <session>`) |
 
 Any action that sends something off the machine asks for `y`/`n` first.
 
+## The service
+
+A background service (`prq daemon`) does all the work: it syncs every `poll_seconds`, starts
+automatic drafts, and makes every change, including the ones you ask for. The TUI is its window:
+it never opens the database, and asks the service over a Unix socket both for what to show and to
+do what you pressed. Only launchd starts the service (at login, and after a crash), so there's
+never a second one; the first `prq` offers to install it.
+
+- `prq pause` (or `:pause`) stops automatic syncs and drafts, and stays paused across restarts.
+  What you ask for still runs: `a`, `S`, `R`. `prq resume` syncs at once and drafts what arrived
+  while paused, within the limits.
+- `prq stop` stops the service until `prq start` or the next login. Running drafts finish.
+- `prq status` says whether it's running, paused, or failing.
+
+Sync, sending and your choices each write their own columns, and starting a draft checks for a
+running one in the same transaction, so nothing you do is undone by a sync running at the same
+time.
+
 ## Automatic jobs
 
-A watcher starts drafts nobody asked for yet. It runs in `prq watch`, which `prq
-service install` keeps running in the background with launchd, or, when no service is watching, in
-an open TUI. A lock makes sure only one of them does; the header says which.
+The service starts drafts nobody asked for yet, after each sync.
 
 | Event | Default job |
 |---|---|
@@ -112,8 +129,7 @@ request at once; `a` drafts those. A PR is drafted once it has been quiet for
 runs have cost `max_cost_per_day_usd`. PRs that match a `[[skip]]` rule, drafts and PRs over
 `max_changed_lines` show as `skipped` in the agent column, with the reason; `a` still drafts
 them. With `notify = true`, a desktop notification tells you when a task arrives (one summary
-for more than three at once) and when its draft is ready. When a draft is
-ready, a desktop notification says so (`notify = false` turns that off).
+for more than three at once) and when its draft is ready.
 
 ```toml
 # ~/.config/prq/config.toml

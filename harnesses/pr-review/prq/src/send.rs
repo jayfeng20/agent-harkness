@@ -137,7 +137,7 @@ pub fn send(conn: &Connection, task: &Task, job: &Job) -> Result<usize> {
         } else {
             f.sent_body = Some(outside_text(f));
         }
-        db::update_finding(&tx, f)?;
+        db::update_sent(&tx, f)?;
     }
     mark_pending(
         &tx,
@@ -232,7 +232,7 @@ fn send_replies(conn: &Connection, task: &Task, job: &Job, findings: Vec<Finding
         f.sent_review_id = Some(review_id);
         f.sent_at = Some(at.clone());
         f.sent_body = Some(text);
-        db::update_finding(conn, &f)?;
+        db::update_sent(conn, &f)?;
         sent += 1;
     }
     for (mut f, thread) in threaded {
@@ -251,7 +251,7 @@ fn send_replies(conn: &Connection, task: &Task, job: &Job, findings: Vec<Finding
         f.sent_comment_id = reply["addPullRequestReviewThreadReply"]["comment"]["databaseId"].as_i64();
         f.sent_at = Some(at.clone());
         f.sent_body = Some(f.body().to_string());
-        db::update_finding(conn, &f)?;
+        db::update_sent(conn, &f)?;
         sent += 1;
     }
     Ok(sent)
@@ -320,7 +320,7 @@ pub fn read_back(conn: &Connection, host: &str) -> Result<()> {
                 }
                 Some(body) => f.outcome = Some(outcome(f, &comments, body).into()),
             }
-            db::update_finding(conn, f)?;
+            db::update_sent(conn, f)?;
         }
     }
     Ok(())

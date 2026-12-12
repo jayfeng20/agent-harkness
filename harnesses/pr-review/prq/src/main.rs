@@ -1,4 +1,5 @@
 mod config;
+mod daemon;
 mod db;
 mod github;
 mod jobs;
@@ -55,9 +56,19 @@ enum Cmd {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Sync and start automatic drafts every poll_seconds, in the foreground
-    Watch,
-    /// Run `prq watch` in the background at login (macOS launchd)
+    /// Whether the background service is running, paused or failing
+    Status,
+    /// Start the background service (it also starts at login)
+    Start,
+    /// Stop the background service until you start it or log in again
+    Stop,
+    /// Stop automatic syncs and drafts; what you ask for still runs
+    Pause,
+    /// Resume them, drafting what arrived while paused
+    Resume,
+    /// Run the background service in the foreground (launchd runs this)
+    Daemon,
+    /// Run the background service at login (macOS launchd)
     Service {
         #[command(subcommand)]
         action: ServiceAction,
@@ -73,16 +84,48 @@ enum ServiceAction {
     Install,
     /// Stop and remove it
     Uninstall,
-    /// Show whether it's running
-    Status,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load()?;
-    let Some(cmd) = cli.cmd else { return tui::run(cfg) };
+    let Some(cmd) = cli.cmd else {
+        ensure_service()?;
+        return tui::run(cfg);
+    };
+    let ok = |msg: &str| {
+        println!("{msg}");
+        Ok(())
+    };
     match cmd {
-        Cmd::Watch => return watch::run_forever(),
+        Cmd::Daemon => return daemon::run(),
+        Cmd::Status => {
+            match daemon::call::<daemon::State>(&daemon::Request::Status) {
+                Ok(s) => println!(
+                    "running{}{}",
+                    if s.paused { ", paused (prq resume)" } else { "" },
+                    s.error.map(|e| format!("; last round failed: {e}")).unwrap_or_default()
+                ),
+                Err(_) => println!("not running (prq start)"),
+            }
+            if cfg!(target_os = "macos") {
+                println!("launchd: {}", service::status()?);
+            }
+            return Ok(());
+        }
+        Cmd::Start => {
+            if daemon::running() {
+                return ok("already running");
+            }
+            if !service::installed() {
+                bail!("the service isn't installed: prq service install");
+            }
+            service::start()?;
+            return ok("started");
+        }
+        Cmd::Stop => return daemon::call::<()>(&daemon::Request::Stop).and_then(|()| ok("stopped")),
+        Cmd::Pause => return daemon::call::<()>(&daemon::Request::Pause).and_then(|()| ok("paused")),
+        Cmd::Resume => return daemon::call::<()>(&daemon::Request::Resume).and_then(|()| ok("resumed")),
         Cmd::Service { action } => {
             match action {
                 ServiceAction::Install => {
@@ -97,7 +140,6 @@ fn main() -> Result<()> {
                     service::uninstall()?;
                     println!("Stopped and removed.");
                 }
-                ServiceAction::Status => println!("{}", service::status()?),
             }
             return Ok(());
         }
@@ -105,7 +147,9 @@ fn main() -> Result<()> {
     }
     let conn = db::open(&config::db_path())?;
     match cmd {
-        Cmd::Watch | Cmd::Service { .. } => unreachable!(),
+        Cmd::Daemon | Cmd::Status | Cmd::Start | Cmd::Stop | Cmd::Pause | Cmd::Resume | Cmd::Service { .. } => {
+            unreachable!()
+        }
         Cmd::Sync => {
             for host in &cfg.hosts {
                 let n = sync::sync_host(&conn, host)?;
@@ -133,7 +177,7 @@ fn main() -> Result<()> {
             let id = sync::add(&conn, &url)?;
             let row = load_row(&conn, &cfg, id)?;
             let kind = row.facts.job_kind();
-            let job_id = jobs::enqueue(&conn, &row.task, kind)?;
+            let job_id = jobs::enqueue(&conn, &row.task, kind)?.context("the agent is already on it")?;
             eprintln!(
                 "Drafting a {kind} of {} (job {job_id}); progress: {}",
                 row.task.key(),
@@ -189,6 +233,28 @@ fn load_row(conn: &Connection, cfg: &Config, id: i64) -> Result<Row> {
         .into_iter()
         .find(|r| r.task.id == id)
         .context("task is gone")
+}
+
+/// The TUI is the service's client, so the service must be running first. Only launchd starts
+/// it, so there's never a second one to race.
+fn ensure_service() -> Result<()> {
+    if daemon::running() {
+        return Ok(());
+    }
+    if service::installed() {
+        service::start()?;
+    } else if confirm("prq runs in the background with launchd, so drafts are ready when you look. Install it now?")? {
+        service::install()?;
+    } else {
+        bail!("the queue needs the background service: prq service install, or prq daemon in another terminal");
+    }
+    for _ in 0..50 {
+        if daemon::running() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    bail!("the service didn't start; its log: {}", service::log_path().display())
 }
 
 /// Asks until the answer is y or n.

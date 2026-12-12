@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 /// Tables are only ever added with `IF NOT EXISTS`; changing a column needs a migration.
 const SCHEMA: &str = "
@@ -122,7 +123,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// What GitHub says about a PR. The rest of `Task` is local state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Pr {
     pub host: String,
     pub repo: String,
@@ -145,7 +146,7 @@ pub struct Pr {
     pub review_decision: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
     pub pr: Pr,
@@ -165,7 +166,7 @@ impl Task {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub gh_id: String,
     /// requested | review | comment | review_comment | head
@@ -366,6 +367,7 @@ pub fn drop_vanished_pending(conn: &Connection, task_id: i64, seen: &[String]) -
 }
 
 /// Local-only fields the user changes from the TUI.
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Field {
     Rank(f64),
     DoneAt(Option<String>),
@@ -389,6 +391,38 @@ pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub fn delete_meta(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+/// Everything the queue shows, as one value the service can send to the TUI.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Data {
+    pub tasks: Vec<Task>,
+    /// By task id.
+    pub items: HashMap<i64, Vec<Item>>,
+    /// By task id.
+    pub jobs: HashMap<i64, Vec<Job>>,
+    /// By job id.
+    pub findings: HashMap<i64, Vec<Finding>>,
+    pub meta: HashMap<String, String>,
+}
+
+pub fn data(conn: &Connection) -> Result<Data> {
+    let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
+    let meta = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Data {
+        tasks: tasks(conn)?,
+        items: items(conn)?,
+        jobs: jobs(conn)?,
+        findings: findings(conn)?,
+        meta,
+    })
+}
+
 pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -398,7 +432,7 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 }
 
 /// One agent run on a task.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Job {
     pub id: i64,
     pub task_id: i64,
@@ -507,7 +541,7 @@ pub fn job_finished(conn: &Connection, job: &Job, now: &str) -> Result<bool> {
 }
 
 /// One comment the agent drafted, and everything that happened to it since.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: i64,
     pub job_id: i64,
@@ -626,16 +660,27 @@ pub fn job_findings(conn: &Connection, job_id: i64) -> Result<Vec<Finding>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Saves the user-editable and GitHub-facing fields of a finding.
-pub fn update_finding(conn: &Connection, f: &Finding) -> Result<()> {
+/// Saves your choices on a finding: whether to send it, your edit, and why you skipped it. A
+/// finding already sent is on GitHub, where you change it instead.
+pub fn update_choice(conn: &Connection, f: &Finding) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE findings SET post = ?2, edited = ?3, reason = ?4 WHERE id = ?1 AND sent_at IS NULL",
+        params![f.id, f.post, f.edited, f.reason],
+    )?;
+    if n == 0 {
+        bail!("already sent; change it on GitHub");
+    }
+    Ok(())
+}
+
+/// Saves what sending, and reading back, learned about a finding on GitHub. Separate from
+/// `update_choice` so neither overwrites the other's columns with a stale copy.
+pub fn update_sent(conn: &Connection, f: &Finding) -> Result<()> {
     conn.execute(
-        "UPDATE findings SET post = ?2, edited = ?3, reason = ?4, sent_review_id = ?5, sent_comment_id = ?6,
-            sent_body = ?7, sent_at = ?8, outcome = ?9 WHERE id = ?1",
+        "UPDATE findings SET sent_review_id = ?2, sent_comment_id = ?3, sent_body = ?4, sent_at = ?5,
+            outcome = ?6 WHERE id = ?1",
         params![
             f.id,
-            f.post,
-            f.edited,
-            f.reason,
             f.sent_review_id,
             f.sent_comment_id,
             f.sent_body,
@@ -699,10 +744,20 @@ mod tests {
         assert_eq!(got, Finding { id: fid, ..f });
 
         got.edited = Some("mine".into());
+        update_choice(&conn, &got).unwrap();
         got.sent_comment_id = Some(9);
-        update_finding(&conn, &got).unwrap();
+        got.sent_at = Some("2026-01-01T00:00:00Z".into());
+        update_sent(&conn, &got).unwrap();
         assert_eq!(findings(&conn).unwrap()[&id], [got.clone()]);
         assert_eq!(got.body(), "mine");
+        // Sending and choosing write their own columns, so a stale copy can't undo the other.
+        let stale = Finding {
+            sent_at: None,
+            sent_comment_id: None,
+            ..got.clone()
+        };
+        assert!(update_choice(&conn, &stale).is_err(), "it's sent: change it on GitHub");
+        assert_eq!(findings(&conn).unwrap()[&id], [got.clone()]);
         let all = jobs(&conn).unwrap();
         assert_eq!(all[&task][0].output.as_ref().unwrap()["verdict"]["kind"], "looks good");
     }

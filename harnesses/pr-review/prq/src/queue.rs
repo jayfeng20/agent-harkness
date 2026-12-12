@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 
 use crate::config::Config;
-use crate::db::{self, Finding, Item, Job, Task};
+use crate::db::{self, Data, Finding, Item, Job, Task};
 use crate::jobs;
 use crate::status::{self, Draft, Facts, Role, Status, Tab};
 use crate::util::{Ts, ts};
@@ -148,25 +148,33 @@ impl Row {
     }
 }
 
+/// Reads the queue from the database, ending jobs whose runner died on the way.
 pub fn load(conn: &Connection, cfg: &Config, now: Ts) -> Result<Vec<Row>> {
-    let mut items = db::items(conn)?;
-    let mut jobs = db::jobs(conn)?;
-    jobs::reap_orphans(conn, &jobs.values().flatten().cloned().collect::<Vec<_>>())?;
-    let mut findings = db::findings(conn)?;
+    let data = db::data(conn)?;
+    jobs::reap_orphans(conn, &data.jobs.values().flatten().cloned().collect::<Vec<_>>())?;
+    Ok(rows(data, cfg, now))
+}
+
+/// The queue, from what the service sent or `load` read.
+pub fn rows(mut data: Data, cfg: &Config, now: Ts) -> Vec<Row> {
     let mut rows = vec![];
-    for task in db::tasks(conn)? {
-        let me = db::get_meta(conn, &format!("login:{}", task.pr.host))?.unwrap_or_default();
-        let its = items.remove(&task.id).unwrap_or_default();
-        let js = jobs.remove(&task.id).unwrap_or_default();
+    for task in data.tasks {
+        let me = data
+            .meta
+            .get(&format!("login:{}", task.pr.host))
+            .cloned()
+            .unwrap_or_default();
+        let its = data.items.remove(&task.id).unwrap_or_default();
+        let js = data.jobs.remove(&task.id).unwrap_or_default();
         let fs = js
             .iter()
             .rev()
             .find(|j| j.status == "done")
-            .and_then(|j| findings.remove(&j.id))
+            .and_then(|j| data.findings.remove(&j.id))
             .unwrap_or_default();
         rows.push(Row::new(task, its, js, fs, me, cfg, now));
     }
-    Ok(rows)
+    rows
 }
 
 /// What agent runs that finished today (local time) cost.
