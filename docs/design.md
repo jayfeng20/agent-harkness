@@ -97,8 +97,11 @@ Any action that sends something off the machine asks for `y`/`n` first.
 A background service (`prq daemon`) does all the work: it syncs every `poll_seconds`, starts
 automatic drafts, and makes every change, including the ones you ask for. The TUI is its window:
 it never opens the database, and asks the service over a Unix socket both for what to show and to
-do what you pressed. Only launchd starts the service (at login, and after a crash), so there's
-never a second one; the first `prq` offers to install it.
+do what you pressed. The commands that change something (`prq sync`, `add`, `review`, `send`) are
+clients too. Only the commands that read (`prq list`, `stats`, `decisions`) open the database,
+read-only, so they work with the service stopped; and each agent run writes its own draft, so it
+finishes even if the service restarts. Only launchd starts the service (at login, and after a
+crash), so there's never a second one; the first `prq` offers to install it.
 
 - `prq pause` (or `:pause`) stops automatic syncs and drafts, and stays paused across restarts.
   What you ask for still runs: `a`, `S`, `R`. `prq resume` syncs at once and drafts what arrived

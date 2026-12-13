@@ -31,7 +31,7 @@ pub enum Request {
     /// Everything the queue shows, and the service's state: a `View`.
     View,
     Status,
-    /// Sync now, even while paused.
+    /// Sync now, even while paused; answers when that sync is done, with what failed.
     Sync,
     Pause,
     Resume,
@@ -138,16 +138,17 @@ pub fn run() -> Result<()> {
 }
 
 /// Syncs every `poll_seconds` and starts what auto-run says is due, unless paused. `wake` asks for
-/// a sync now, which runs even while paused.
-fn spawn_worker(state: Arc<Mutex<State>>) -> Sender<()> {
-    let (wake, rx) = mpsc::channel::<()>();
+/// a sync now, which runs even while paused; the worker answers on the sender it carries once
+/// that round is done.
+fn spawn_worker(state: Arc<Mutex<State>>) -> Sender<Sender<()>> {
+    let (wake, rx) = mpsc::channel::<Sender<()>>();
     std::thread::spawn(move || {
         let conn = match db::open(&config::db_path()) {
             Ok(c) => c,
             Err(e) => return log(&format!("database: {e:#}")),
         };
         let mut cfg = Config::default();
-        let mut asked = false;
+        let mut asked: Vec<Sender<()>> = vec![];
         loop {
             // Re-read the config each round, so edits apply without a restart.
             match Config::load() {
@@ -161,18 +162,23 @@ fn spawn_worker(state: Arc<Mutex<State>>) -> Sender<()> {
             if let Err(e) = reaped {
                 log(&format!("ending dead jobs: {e:#}"));
             }
-            if asked || !paused {
+            if !asked.is_empty() || !paused {
                 state.lock().unwrap().syncing = true;
                 let errors = round(&conn, &cfg, paused);
                 let mut s = state.lock().unwrap();
                 s.syncing = false;
                 s.error = (!errors.is_empty()).then(|| errors.join("; "));
             }
-            asked = match rx.recv_timeout(Duration::from_secs(cfg.poll_seconds)) {
-                Ok(()) => true,
-                Err(RecvTimeoutError::Timeout) => false,
+            for done in asked.drain(..) {
+                // Fails only if the client stopped waiting.
+                let _ = done.send(());
+            }
+            match rx.recv_timeout(Duration::from_secs(cfg.poll_seconds)) {
+                Ok(done) => asked.push(done),
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
-            };
+            }
+            asked.extend(rx.try_iter());
         }
     });
     wake
@@ -195,7 +201,7 @@ fn round(conn: &Connection, cfg: &Config, paused: bool) -> Vec<String> {
     errors
 }
 
-fn serve(stream: UnixStream, state: &Mutex<State>, wake: &Sender<()>) -> Result<()> {
+fn serve(stream: UnixStream, state: &Mutex<State>, wake: &Sender<Sender<()>>) -> Result<()> {
     let mut line = String::new();
     // `running()` connects and hangs up without asking anything.
     if BufReader::new(&stream).read_line(&mut line)? == 0 {
@@ -215,7 +221,7 @@ fn serve(stream: UnixStream, state: &Mutex<State>, wake: &Sender<()>) -> Result<
     Ok(())
 }
 
-fn handle(req: Request, state: &Mutex<State>, wake: &Sender<()>) -> Result<Value> {
+fn handle(req: Request, state: &Mutex<State>, wake: &Sender<Sender<()>>) -> Result<Value> {
     let conn = db::open(&config::db_path())?;
     let set_paused = |paused: bool| -> Result<()> {
         match paused {
@@ -231,12 +237,21 @@ fn handle(req: Request, state: &Mutex<State>, wake: &Sender<()>) -> Result<Value
             state: state.lock().unwrap().clone(),
         }),
         Request::Status => json!(state.lock().unwrap().clone()),
-        Request::Sync => json!(wake.send(())?),
+        Request::Sync => {
+            let (done, wait) = mpsc::channel();
+            wake.send(done)?;
+            wait.recv()?;
+            if let Some(e) = state.lock().unwrap().error.clone() {
+                bail!(e);
+            }
+            Value::Null
+        }
         Request::Pause => json!(set_paused(true)?),
         Request::Resume => {
             set_paused(false)?;
             // Catch up now: anything that arrived while paused is drafted, within the limits.
-            json!(wake.send(())?)
+            // Nobody waits for that round.
+            json!(wake.send(mpsc::channel().0)?)
         }
         Request::Stop => Value::Null,
         Request::Set { task_id, field } => json!(db::set(&conn, task_id, &field)?),
