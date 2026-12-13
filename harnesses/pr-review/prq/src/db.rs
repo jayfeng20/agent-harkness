@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// Tables are only ever added with `IF NOT EXISTS`; changing a column needs a migration.
@@ -93,6 +93,17 @@ CREATE TABLE IF NOT EXISTS findings (
     patch           TEXT
 );
 ";
+
+/// For commands that only read (`prq list`, `stats`, `decisions`): SQLite refuses any write on
+/// it. It neither creates nor migrates the database; the service does.
+pub fn open_read_only(path: &Path) -> Result<Connection> {
+    if !path.exists() {
+        bail!("no queue yet: the service makes it on its first sync (prq start)");
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -820,5 +831,22 @@ mod tests {
         let got = &items(&conn).unwrap()[&id];
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body, "v2");
+    }
+
+    #[test]
+    fn read_only_reads_while_the_service_writes() {
+        let dir = std::env::temp_dir().join(format!("prq-ro-{}", std::process::id()));
+        let path = dir.join("prq.db");
+        let service = open(&path).unwrap();
+        upsert_task(&service, &pr(1), "reviewer", true, "t0").unwrap();
+        let reader = open_read_only(&path).unwrap();
+        assert_eq!(data(&reader).unwrap().tasks.len(), 1);
+        assert!(set_meta(&reader, "k", "v").is_err(), "the reader can't write");
+        upsert_task(&service, &pr(2), "reviewer", true, "t0").unwrap();
+        assert_eq!(data(&reader).unwrap().tasks.len(), 2, "it sees the service's writes");
+        drop((service, reader));
+        let stopped = open_read_only(&path).unwrap();
+        assert_eq!(data(&stopped).unwrap().tasks.len(), 2, "and with the service stopped");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

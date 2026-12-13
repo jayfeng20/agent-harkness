@@ -10,9 +10,9 @@ From the repo root, after `./install.sh` has linked the skills:
 ```bash
 cargo install --path harnesses/pr-review/prq  # needs Rust; puts `prq` on your PATH
 prq                                           # open the queue; ? shows the keys
-prq sync                                      # fetch once and print the queue
+prq sync                                      # fetch now and print the queue
 prq add <PR url>                              # add any PR to review
-prq review <PR url>                           # draft a review now and print it (replies, on your own PR)
+prq review <PR url>                           # draft a review now (replies, on your own PR)
 prq send <PR url>                             # send the checked draft comments, after you answer y
 prq service install                           # run the background service at login (macOS)
 prq pause                                     # no automatic syncs or drafts until `prq resume`
@@ -29,7 +29,9 @@ A background service syncs and drafts new review requests and comments; the queu
 and the first `prq` offers to install it with launchd. `prq pause` stops the automatic part
 until `prq resume`, which drafts what arrived meanwhile; `prq stop` stops the service until `prq
 start` or the next login. Elsewhere than macOS, run `prq daemon` under your own supervisor. Only
-requests that arrive after prq first ran are drafted; `a` drafts older ones.
+requests that arrive after prq first ran are drafted; `a` drafts older ones. The commands that
+change something (`sync`, `add`, `review`, `send`) ask the service to do it; `list`, `stats` and
+`decisions` only read, so they work with it stopped.
 
 Settings go in `~/.config/prq/config.toml`; every key is optional:
 

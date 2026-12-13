@@ -311,8 +311,7 @@ impl App {
             KeyCode::Char('S') => return self.ask_send(),
             KeyCode::Char('c') => return self.continue_in_claude(),
             KeyCode::Char('R') => {
-                daemon::call::<()>(&Request::Sync)?;
-                self.message = Some("syncing…".into());
+                self.sync();
                 return Ok(());
             }
             _ => {}
@@ -672,10 +671,7 @@ impl App {
         let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
         match name {
             "q" | "quit" => self.quit = true,
-            "sync" => {
-                daemon::call::<()>(&Request::Sync)?;
-                self.message = Some("syncing…".into());
-            }
+            "sync" => self.sync(),
             "pause" => {
                 daemon::call::<()>(&Request::Pause)?;
                 self.message = Some("paused: no automatic syncs or drafts until :resume".into());
@@ -713,6 +709,13 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The service answers when the sync is done, so ask on another thread. The header shows it
+    /// syncing, and any failure, meanwhile.
+    fn sync(&mut self) {
+        std::thread::spawn(|| daemon::call::<()>(&Request::Sync));
+        self.message = Some("syncing…".into());
     }
 
     fn switch_tab(&mut self, step: i32) {
