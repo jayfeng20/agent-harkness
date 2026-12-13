@@ -183,8 +183,8 @@ timeout_minutes = 30
   submitted review back and records each comment as kept, edited or deleted. If you discard the
   pending review instead, its comments become sendable again.
 - **Replies.** When comments wait for your answer (on your PR, or replies to you and mentions
-  on others'), `a` runs `/respond-to-review`; on your own PR with nothing to answer it reviews
-  it instead, which is handy before asking others. prq marks the comments it counts as waiting
+  on others'), `a` runs `/respond-to-review`. On your own PR with nothing to answer there's
+  nothing to draft: prq doesn't review your own work. prq marks the comments it counts as waiting
   (`to_answer` in the comments file), and for each the agent decides fix, reply, no reply or ask
   you. On someone else's PR it checks any "fixed" against the code. A `no reply` stays in the
   task, with why, so you confirm it with `x`. A fix comes as a patch against the head; prq checks it with

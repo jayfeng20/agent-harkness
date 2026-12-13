@@ -16,7 +16,7 @@ use crate::daemon::{self, Request, State, View};
 use crate::db::{Field, Finding};
 use crate::jobs;
 use crate::queue::{self, Row};
-use crate::status::{Status, Tab};
+use crate::status::{self, Status, Tab};
 use crate::util::{Ts, fmt_ts, now, ts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -684,8 +684,7 @@ impl App {
                 let id: i64 = daemon::call(&Request::Add { url: arg.trim().into() })?;
                 self.reload()?;
                 let Some(tab) = self.rows.iter().find(|r| r.task.id == id).and_then(|r| r.tab) else {
-                    self.message =
-                        Some("nothing for you on your PR yet; prq review <url> drafts a review of it".into());
+                    self.message = Some(status::NOTHING_TO_ANSWER.into());
                     return Ok(());
                 };
                 self.tab = tab;

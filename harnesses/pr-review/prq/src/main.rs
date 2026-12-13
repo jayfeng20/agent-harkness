@@ -65,7 +65,7 @@ enum ServiceCmd {
     Sync,
     /// Add any PR to review, by URL
     Add { url: String },
-    /// Draft a review of a PR now with /review-pr, or replies on your own with /respond-to-review
+    /// Draft a review of a PR now with /review-pr, or replies to comments for you with /respond-to-review
     Review { url: String },
     /// Send a PR's checked draft comments as a pending review, after you confirm
     Send { url: String },
@@ -169,8 +169,12 @@ impl ServiceCmd {
                 print_list(&queue(cfg)?, cfg, false);
             }
             ServiceCmd::Add { url } => {
-                daemon::call::<i64>(&Request::Add { url })?;
-                print_list(&queue(cfg)?, cfg, false);
+                let id: i64 = daemon::call(&Request::Add { url })?;
+                let rows = queue(cfg)?;
+                print_list(&rows, cfg, false);
+                if rows.iter().find(|r| r.task.id == id).is_none_or(|r| r.tab.is_none()) {
+                    println!("{}", status::NOTHING_TO_ANSWER);
+                }
             }
             ServiceCmd::Review { url } => {
                 let task_id: i64 = daemon::call(&Request::Add { url: url.clone() })?;

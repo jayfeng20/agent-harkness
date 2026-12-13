@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::config::{self, Config};
 use crate::db::{self, Field, Finding};
 use crate::util::{fmt_ts, now};
-use crate::{jobs, queue, send, stats, sync, watch};
+use crate::{jobs, queue, send, stats, status, sync, watch};
 
 /// What a client asks the service for.
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,7 +262,7 @@ fn handle(req: Request, state: &Mutex<State>, wake: &Sender<Sender<()>>) -> Resu
                 .into_iter()
                 .find(|r| r.task.id == task_id)
                 .context("task is gone")?;
-            let kind = row.facts.job_kind();
+            let kind = row.facts.job_kind().context(status::NOTHING_TO_ANSWER)?;
             let id = jobs::enqueue(&conn, &row.task, kind)?.context("the agent is already on it")?;
             jobs::spawn(id)?;
             json!(kind)

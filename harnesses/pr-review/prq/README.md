@@ -12,7 +12,7 @@ cargo install --path harnesses/pr-review/prq  # needs Rust; puts `prq` on your P
 prq                                           # open the queue; ? shows the keys
 prq sync                                      # fetch now and print the queue
 prq add <PR url>                              # add any PR to review
-prq review <PR url>                           # draft a review now (replies, on your own PR)
+prq review <PR url>                           # draft a review now, or replies to comments for you
 prq send <PR url>                             # send the checked draft comments, after you answer y
 prq service install                           # run the background service at login (macOS)
 prq pause                                     # no automatic syncs or drafts until `prq resume`
