@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -113,7 +114,7 @@ pub struct App {
     undo: Vec<Vec<(i64, Field)>>,
     /// The service's state, as of the last reload.
     pub service: State,
-    /// Why the last reload failed: usually that the service stopped.
+    /// Why the service can't be reached, when the last reload or `watch_service` failed.
     pub service_error: Option<String>,
     pub logins: Vec<String>,
     pub synced_at: Option<Ts>,
@@ -155,16 +156,26 @@ pub fn run(cfg: Config) -> Result<()> {
     };
     app.reload()?;
 
+    let changes = watch_service();
     let mut terminal = ratatui::init();
     let result = (|| -> Result<()> {
-        let mut last_reload = std::time::Instant::now();
+        let mut last_reload = Instant::now();
         while !app.quit {
-            // The service and its jobs change things on their own; ask again about once a second.
-            // If it stopped, keep showing the last answer and say so.
-            if last_reload.elapsed() > Duration::from_secs(1) {
-                app.service_error = app.reload().err().map(|e| format!("{e:#}"));
-                last_reload = std::time::Instant::now();
+            // Reload when the service says something changed, and each minute anyway: statuses
+            // also depend on the time, as when a snooze ends. If the service stopped, keep showing
+            // the last answer and say so.
+            let mut reload = last_reload.elapsed() > Duration::from_secs(60);
+            for change in changes.try_iter() {
+                match change {
+                    Ok(()) => reload = true,
+                    Err(e) => app.service_error = Some(e),
+                }
             }
+            if reload {
+                app.service_error = app.reload().err().map(|e| format!("{e:#}"));
+                last_reload = Instant::now();
+            }
+            app.now = now();
             terminal.draw(|f| view::draw(f, &mut app))?;
             if event::poll(Duration::from_millis(250))?
                 && let Event::Key(k) = event::read()?
@@ -188,6 +199,24 @@ pub fn run(cfg: Config) -> Result<()> {
     })();
     ratatui::restore();
     result
+}
+
+/// `Ok` each time the service says something changed, `Err` when it can't be reached; then it
+/// tries again every 2 seconds.
+fn watch_service() -> Receiver<Result<(), String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let Err(e) = daemon::watch(|| {
+                let _ = tx.send(Ok(()));
+            });
+            if tx.send(Err(format!("{e:#}"))).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    rx
 }
 
 impl App {
