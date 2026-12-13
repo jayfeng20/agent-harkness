@@ -3,7 +3,8 @@
 //!
 //! A job gets a checkout of the PR and tools that read, and nothing that posts. Sending is a
 //! separate step the user confirms (`send.rs`). The tool list is a guard, not a sandbox: it also
-//! leaves out commands whose options can run programs or write files (see `ALLOWED_TOOLS`).
+//! leaves out commands whose options can run programs or write files (see `ALLOWED_TOOLS`), and
+//! reading is limited to the folders the job needs (`readable_dirs`).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -94,10 +95,11 @@ pub const REPLY_SCHEMA: &str = r#"{
 /// `git fetch` (`--upload-pack`), `git remote` (`add`, `set-url`) and `gh api` (`-f` makes it a
 /// POST). Instead, prq fetches the PR itself, checks its head out for Read, Grep and Glob,
 /// and writes the PR's comments to a file.
+///
+/// Read, Grep and Glob aren't listed on purpose: listed, they read any file you can, such as a
+/// shell profile with keys in it; unlisted, Claude Code allows them only in the working folder
+/// and the `--add-dir` folders (`readable_dirs`). It limits git's paths the same way.
 const ALLOWED_TOOLS: &[&str] = &[
-    "Read",
-    "Grep",
-    "Glob",
     "Agent",
     "Bash(gh pr view *)",
     "Bash(gh pr diff *)",
@@ -121,6 +123,28 @@ const DENIED_TOOLS: &[&str] = &[
     "WebSearch",
     "Bash(git * --output*)",
 ];
+
+/// What the agent may read besides the clone it runs in: the job's folder (the PR's checkout, the
+/// comments file), the skill's own files, and your review rules. Claude Code checks a symlink and
+/// its target both, and skills are usually linked from a clone of this repo, so a linked folder
+/// goes in under both paths.
+fn readable_dirs(job_dir: &Path, skill: &str) -> Vec<PathBuf> {
+    let wanted = [
+        job_dir.to_path_buf(),
+        config::home().join(".claude/skills").join(skill),
+        config::config_dir().join("rules"),
+    ];
+    let mut dirs = vec![];
+    for d in wanted.into_iter().filter(|d| d.exists()) {
+        if let Ok(real) = d.canonicalize()
+            && real != d
+        {
+            dirs.push(real);
+        }
+        dirs.push(d);
+    }
+    dirs
+}
 
 pub fn job_dir(id: i64) -> PathBuf {
     config::data_dir().join("jobs").join(id.to_string())
@@ -466,11 +490,17 @@ fn run_inner(conn: &Connection, cfg: &Config, job: &mut Job) -> Result<()> {
         .args(["--model", &cfg.engine.model])
         .args(["--allowedTools", &ALLOWED_TOOLS.join(",")])
         .args(["--disallowedTools", &DENIED_TOOLS.join(",")])
-        .arg("--add-dir")
-        .arg(&dir)
         .stdin(Stdio::null())
         .stdout(File::create(dir.join("stream.jsonl"))?)
         .stderr(File::create(dir.join("stderr.log"))?);
+    let skill = if job.kind == "reply" {
+        "respond-to-review"
+    } else {
+        "review-pr"
+    };
+    for d in readable_dirs(&dir, skill) {
+        cmd.arg("--add-dir").arg(d);
+    }
     if !cfg.engine.use_api_key {
         cmd.env_remove("ANTHROPIC_API_KEY");
     }
@@ -902,5 +932,22 @@ mod tests {
         let got = finding_from(&f, &job, 1);
         assert_eq!((got.job_id, got.task_id, got.line, got.post), (7, 2, 3, true));
         assert_eq!(got.body(), "issue (blocking): x");
+    }
+
+    #[test]
+    fn a_linked_folder_is_readable_under_both_paths() {
+        let base = std::env::temp_dir().join(format!("prq-dirs-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dirs = readable_dirs(&link, "no-such-skill");
+        assert!(dirs.contains(&link));
+        assert!(dirs.contains(&real.canonicalize().unwrap()));
+        assert!(
+            !dirs.iter().any(|d| d.ends_with("no-such-skill")),
+            "missing folders are left out"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
