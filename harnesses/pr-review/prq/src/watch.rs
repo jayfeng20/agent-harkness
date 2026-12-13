@@ -81,11 +81,13 @@ pub fn due(rows: &[Row], cfg: &Config, now: Ts, since: Ts) -> Vec<Due> {
     rows.iter()
         .filter(|r| wanted(r, cfg, since))
         .filter(|r| ts(&r.task.pr.updated_at).is_none_or(|u| now - u >= quiet))
-        .take(cfg.limits.max_parallel_jobs.saturating_sub(busy))
-        .map(|r| Due {
-            task_id: r.task.id,
-            kind: r.facts.job_kind(),
+        .filter_map(|r| {
+            Some(Due {
+                task_id: r.task.id,
+                kind: r.facts.job_kind()?,
+            })
         })
+        .take(cfg.limits.max_parallel_jobs.saturating_sub(busy))
         .collect()
 }
 
@@ -424,11 +426,7 @@ mod tests {
         assert_eq!(glanced.status, Status::ToAnswer(1));
         assert_eq!(due_now(glanced).len(), 1, "looking at a comment doesn't answer it");
         let quiet = mine(vec![], &[]);
-        assert_eq!(
-            quiet.facts.job_kind(),
-            "review",
-            "a on your PR with nothing to answer self-reviews"
-        );
+        assert_eq!(quiet.facts.job_kind(), None, "no self-review on your PR");
         assert!(due_now(quiet).is_empty());
     }
 

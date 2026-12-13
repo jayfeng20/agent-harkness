@@ -53,6 +53,9 @@ impl Role {
     }
 }
 
+/// Why there's no draft to ask for on your own PR, and where it'll be when there is.
+pub const NOTHING_TO_ANSWER: &str = "nothing to answer on your PR yet; it shows up when someone comments";
+
 /// Your part in a task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -269,14 +272,16 @@ impl Facts {
     }
 
     /// What the agent drafts here: a review while one is requested, else replies when comments
-    /// wait for your answer, else a review (of your own PR too, if you ask for one).
-    pub fn job_kind(&self) -> &'static str {
+    /// wait for your answer, else a review. Nothing on your own PR until someone comments.
+    pub fn job_kind(&self) -> Option<&'static str> {
         if !self.cycle_open() && self.unanswered().next().is_some() {
-            "reply"
+            Some("reply")
+        } else if self.role == Role::Author {
+            None
         } else if self.my_review_at.is_some() {
-            "re-review"
+            Some("re-review")
         } else {
-            "review"
+            Some("review")
         }
     }
 
