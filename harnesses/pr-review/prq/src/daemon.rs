@@ -1,11 +1,13 @@
 //! The background service: it syncs, starts automatic drafts and sends, and the TUI is its
 //! client. The TUI never opens the database: it asks the service what to show and sends what you
-//! do, one JSON line each way over a Unix socket, one connection per request.
+//! do, one JSON line each way over a Unix socket, one connection per request. It also keeps one
+//! connection open (`Watch`) to hear when to ask again.
 //!
 //! launchd starts the service (`prq service install`), and nothing else does, so checking whether
 //! something answers on the socket is enough to keep a second one from running.
 
-use std::io::{BufRead, BufReader, Write};
+use std::convert::Infallible;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -30,6 +32,9 @@ use crate::{jobs, queue, send, stats, status, sync, watch};
 pub enum Request {
     /// Everything the queue shows, and the service's state: a `View`.
     View,
+    /// Keeps the connection open; the service writes a line now and each time the queue or its
+    /// state changes.
+    Watch,
     Status,
     /// Sync now, even while paused; answers when that sync is done, with what failed.
     Sync,
@@ -61,7 +66,7 @@ pub enum Request {
     Stats,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     /// No automatic syncs or drafts until you resume; what you ask for still runs.
     pub paused: bool,
@@ -90,17 +95,32 @@ pub fn running() -> bool {
     UnixStream::connect(socket_path()).is_ok()
 }
 
-/// Sends one request and returns the service's answer.
-pub fn call<T: DeserializeOwned>(req: &Request) -> Result<T> {
+fn send(req: &Request) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(socket_path()).context("prq's service isn't running (prq start)")?;
     serde_json::to_writer(&mut stream, req)?;
     stream.write_all(b"\n")?;
+    Ok(stream)
+}
+
+/// Sends one request and returns the service's answer.
+pub fn call<T: DeserializeOwned>(req: &Request) -> Result<T> {
+    let stream = send(req)?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     match serde_json::from_str::<Result<Value, String>>(&line).context("no answer from prq's service")? {
         Ok(v) => Ok(serde_json::from_value(v)?),
         Err(e) => Err(anyhow!(e)),
     }
+}
+
+/// Calls `changed` once at the start and again each time the service says something changed,
+/// until the service stops.
+pub fn watch(mut changed: impl FnMut()) -> Result<Infallible> {
+    for line in BufReader::new(send(&Request::Watch)?).lines() {
+        line?;
+        changed();
+    }
+    bail!("prq's service stopped")
 }
 
 fn log(msg: &str) {
@@ -208,6 +228,9 @@ fn serve(stream: UnixStream, state: &Mutex<State>, wake: &Sender<Sender<()>>) ->
         return Ok(());
     }
     let req: Request = serde_json::from_str(&line)?;
+    if matches!(req, Request::Watch) {
+        return tell_changes(&stream, state);
+    }
     let stop = matches!(req, Request::Stop);
     let reply = handle(req, state, wake).map_err(|e| format!("{e:#}"));
     serde_json::to_writer(&stream, &reply)?;
@@ -219,6 +242,31 @@ fn serve(stream: UnixStream, state: &Mutex<State>, wake: &Sender<Sender<()>>) ->
         std::process::exit(0);
     }
     Ok(())
+}
+
+/// Writes a line now and each time the database or `state` changes, until the client hangs up.
+/// Agent runs write from their own processes, so their changes come with no request to notice
+/// them by. SQLite's `data_version` counts commits by every other connection, so checking it twice
+/// a second catches everyone's without reading any data.
+fn tell_changes(mut stream: &UnixStream, state: &Mutex<State>) -> Result<()> {
+    let conn = db::open(&config::db_path())?;
+    // Waiting for the client to hang up is also the pause between checks.
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut last = None;
+    loop {
+        let version: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        let now = Some((version, state.lock().unwrap().clone()));
+        if now != last {
+            stream.write_all(b"\n")?;
+            last = now;
+        }
+        match stream.read(&mut [0; 1]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn handle(req: Request, state: &Mutex<State>, wake: &Sender<Sender<()>>) -> Result<Value> {
@@ -236,6 +284,7 @@ fn handle(req: Request, state: &Mutex<State>, wake: &Sender<Sender<()>>) -> Resu
             data: db::data(&conn)?,
             state: state.lock().unwrap().clone(),
         }),
+        Request::Watch => bail!("watch keeps its connection; serve handles it"),
         Request::Status => json!(state.lock().unwrap().clone()),
         Request::Sync => {
             let (done, wait) = mpsc::channel();
