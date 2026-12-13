@@ -99,10 +99,11 @@ pub fn report(conn: &Connection, now: Ts) -> Result<Vec<(String, String)>> {
                     .is_some_and(|t| t.with_timezone(&Local).date_naive() > from)
             })
             .filter_map(|j| j.cost_usd)
-            .sum()
+            // Not `sum()`: summing no f64s gives -0.0, which prints as $-0.00.
+            .fold(0.0, |a, c| a + c)
     };
     let count = |status: &str| d.jobs.iter().filter(|j| j.status == status).count();
-    let all: f64 = d.jobs.iter().filter_map(|j| j.cost_usd).sum();
+    let all = d.jobs.iter().filter_map(|j| j.cost_usd).fold(0.0, |a, c| a + c);
     let mut rows = vec![(
         "Agent runs".to_string(),
         format!(
@@ -263,6 +264,11 @@ mod tests {
 
         let report: HashMap<String, String> = report(&conn, now).unwrap().into_iter().collect();
         assert!(report["Agent runs"].starts_with("2 (2 done, 0 failed) · $3.00 in all, $3.00 today"));
+        let later: HashMap<String, String> = super::report(&conn, now + chrono::Duration::days(2))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(later["Agent runs"].contains("$0.00 today"), "{}", later["Agent runs"]);
         assert!(report["Reviews"].starts_with("1 drafts, 3 findings: 1 sent (0 kept, 1 edited"));
         assert_eq!(report["Skipped as"], "taste 1");
         assert_eq!(report["Sent/found"], "bug 1/1 · style 0/2");
