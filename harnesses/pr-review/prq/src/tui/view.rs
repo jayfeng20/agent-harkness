@@ -203,6 +203,7 @@ fn draw_list(f: &mut Frame, app: &mut App) {
         let list = List::new(lines).highlight_style(Style::new().bg(app.palette.selection).bold());
         f.render_stateful_widget(list, body, &mut app.list_state);
     }
+    let footer = activity_corner(f, app, footer);
     f.render_widget(footer_line(app), footer);
 }
 
@@ -221,9 +222,7 @@ fn header_line(app: &App) -> Line<'static> {
         ));
         return Line::from(spans);
     }
-    if info.syncing {
-        spans.push(Span::styled("syncing…", fg(p.in_progress)));
-    } else if let Some(t) = app.synced_at {
+    if let Some(t) = app.synced_at {
         spans.push(Span::styled(format!("synced {}", ago_phrase(t, app.now)), fg(p.faint)));
     } else {
         spans.push(Span::styled("not synced yet", fg(p.faint)));
@@ -580,7 +579,23 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
         .wrap(Wrap { trim: false })
         .scroll((d.scroll, 0));
     f.render_widget(para, body);
+    let crumbs = activity_corner(f, app, crumbs);
     f.render_widget(crumb, crumbs);
+}
+
+/// Draws a spinner and what's in progress at the right end of `area`, the screen's bottom row,
+/// and returns the rest of it.
+fn activity_corner(f: &mut Frame, app: &App, area: Rect) -> Rect {
+    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let labels = app.activity();
+    if labels.is_empty() {
+        return area;
+    }
+    let frame = SPINNER[app.now.timestamp_subsec_millis() as usize / 100 % SPINNER.len()];
+    let span = Span::styled(format!(" {frame} {} ", labels.join(" · ")), fg(app.palette.in_progress));
+    let [rest, corner] = Layout::horizontal([Constraint::Min(0), Constraint::Length(span.width() as u16)]).areas(area);
+    f.render_widget(span, corner);
+    rest
 }
 
 fn with_none((text, count): (Text<'static>, Option<usize>)) -> (Text<'static>, Option<usize>, Option<(usize, usize)>) {

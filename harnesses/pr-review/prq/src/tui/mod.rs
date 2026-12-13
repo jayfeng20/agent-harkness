@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 
@@ -82,6 +82,19 @@ pub enum Action {
     Send { task_id: i64, job_id: i64 },
 }
 
+/// A request that talks to GitHub and takes seconds, so it runs off the main thread and the
+/// screen keeps drawing; the corner shows `label` meanwhile.
+struct Busy {
+    label: &'static str,
+    done: Receiver<Result<Done>>,
+}
+
+/// What a `Busy` request answered.
+enum Done {
+    Sent(usize),
+    Added(i64),
+}
+
 /// Something that needs the whole terminal: the TUI steps aside until it exits.
 enum Suspend {
     Edit { finding: Box<Finding>, job_id: i64 },
@@ -110,6 +123,7 @@ pub struct App {
     pub cut: Option<i64>,
     pending: Option<char>,
     suspend: Option<Suspend>,
+    busy: Option<Busy>,
     /// Each entry restores the fields one action changed.
     undo: Vec<Vec<(i64, Field)>>,
     /// The service's state, as of the last reload.
@@ -144,6 +158,7 @@ pub fn run(cfg: Config) -> Result<()> {
         cut: None,
         pending: None,
         suspend: None,
+        busy: None,
         undo: vec![],
         service: State::default(),
         service_error: None,
@@ -175,9 +190,14 @@ pub fn run(cfg: Config) -> Result<()> {
                 app.service_error = app.reload().err().map(|e| format!("{e:#}"));
                 last_reload = Instant::now();
             }
+            if let Err(e) = app.finish_busy() {
+                app.message = Some(format!("error: {e:#}"));
+            }
             app.now = now();
             terminal.draw(|f| view::draw(f, &mut app))?;
-            if event::poll(Duration::from_millis(250))?
+            // Draw more often while the spinner turns.
+            let tick = if app.activity().is_empty() { 250 } else { 100 };
+            if event::poll(Duration::from_millis(tick))?
                 && let Event::Key(k) = event::read()?
                 && k.kind == KeyEventKind::Press
                 && let Err(e) = app.on_key(k)
@@ -219,6 +239,12 @@ fn watch_service() -> Receiver<Result<(), String>> {
     rx
 }
 
+/// The service answers when the sync is done, so ask on another thread. The corner shows it
+/// syncing meanwhile, and the header any failure.
+fn sync() {
+    std::thread::spawn(|| daemon::call::<()>(&Request::Sync));
+}
+
 impl App {
     fn reload(&mut self) -> Result<()> {
         let keep = self.selected().map(|r| r.task.id);
@@ -248,6 +274,64 @@ impl App {
         }
         self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
         Ok(())
+    }
+
+    /// What's in progress, for the corner: your own request, a sync, and drafts.
+    pub fn activity(&self) -> Vec<String> {
+        let drafting = self.rows.iter().filter(|r| r.jobs.iter().any(|j| j.active())).count();
+        [
+            self.busy.as_ref().map(|b| b.label.to_string()),
+            self.service.syncing.then(|| "syncing".to_string()),
+            (drafting > 0).then(|| format!("drafting {drafting}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// One at a time, so a second `S` can't send the same comments while the first is on its way.
+    fn in_background(&mut self, label: &'static str, work: impl FnOnce() -> Result<Done> + Send + 'static) {
+        if let Some(b) = &self.busy {
+            self.message = Some(format!("still {}…", b.label));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(work()));
+        self.busy = Some(Busy { label, done: rx });
+    }
+
+    /// Shows what the `Busy` request answered, once it has.
+    fn finish_busy(&mut self) -> Result<()> {
+        let Some(b) = &self.busy else { return Ok(()) };
+        let done = match b.done.try_recv() {
+            Ok(done) => done,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => Err(anyhow!("{} stopped without an answer", b.label)),
+        };
+        self.busy = None;
+        match done? {
+            Done::Sent(n) => {
+                self.message = Some(format!(
+                    "sent {n} comments as a pending review; submit it on GitHub (o opens it)"
+                ));
+                self.reload()
+            }
+            Done::Added(id) => {
+                self.reload()?;
+                let Some(tab) = self.rows.iter().find(|r| r.task.id == id).and_then(|r| r.tab) else {
+                    self.message = Some(status::NOTHING_TO_ANSWER.into());
+                    return Ok(());
+                };
+                self.tab = tab;
+                self.cursor = self
+                    .visible()
+                    .iter()
+                    .position(|&i| self.rows[i].task.id == id)
+                    .unwrap_or(0);
+                self.message = Some("added; a asks the agent for a draft".into());
+                Ok(())
+            }
+        }
     }
 
     /// Indexes into `rows` of the current tab's tasks, in the user's order.
@@ -340,7 +424,7 @@ impl App {
             KeyCode::Char('S') => return self.ask_send(),
             KeyCode::Char('c') => return self.continue_in_claude(),
             KeyCode::Char('R') => {
-                self.sync();
+                sync();
                 return Ok(());
             }
             _ => {}
@@ -563,11 +647,10 @@ impl App {
     fn act(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Send { task_id, job_id } => {
-                let n: usize = daemon::call(&Request::Send { task_id, job_id })?;
-                self.message = Some(format!(
-                    "sent {n} comments as a pending review; submit it on GitHub (o opens it)"
-                ));
-                self.reload()
+                self.in_background("sending", move || {
+                    Ok(Done::Sent(daemon::call(&Request::Send { task_id, job_id })?))
+                });
+                Ok(())
             }
         }
     }
@@ -700,7 +783,7 @@ impl App {
         let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
         match name {
             "q" | "quit" => self.quit = true,
-            "sync" => self.sync(),
+            "sync" => sync(),
             "pause" => {
                 daemon::call::<()>(&Request::Pause)?;
                 self.message = Some("paused: no automatic syncs or drafts until :resume".into());
@@ -710,19 +793,8 @@ impl App {
                 self.message = Some("resumed; drafting what arrived while paused".into());
             }
             "add" => {
-                let id: i64 = daemon::call(&Request::Add { url: arg.trim().into() })?;
-                self.reload()?;
-                let Some(tab) = self.rows.iter().find(|r| r.task.id == id).and_then(|r| r.tab) else {
-                    self.message = Some(status::NOTHING_TO_ANSWER.into());
-                    return Ok(());
-                };
-                self.tab = tab;
-                self.cursor = self
-                    .visible()
-                    .iter()
-                    .position(|&i| self.rows[i].task.id == id)
-                    .unwrap_or(0);
-                self.message = Some("added; a asks the agent for a draft".into());
+                let url = arg.trim().to_string();
+                self.in_background("adding", move || Ok(Done::Added(daemon::call(&Request::Add { url })?)));
             }
             "help" => self.mode = Mode::Help,
             "stats" => {
@@ -737,13 +809,6 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    /// The service answers when the sync is done, so ask on another thread. The header shows it
-    /// syncing, and any failure, meanwhile.
-    fn sync(&mut self) {
-        std::thread::spawn(|| daemon::call::<()>(&Request::Sync));
-        self.message = Some("syncing…".into());
     }
 
     fn switch_tab(&mut self, step: i32) {
