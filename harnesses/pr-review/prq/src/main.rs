@@ -13,7 +13,7 @@ mod tui;
 mod util;
 mod watch;
 
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -108,7 +108,23 @@ enum LaunchdAction {
 }
 
 fn main() -> Result<()> {
+    match run() {
+        // `prq list | head` closes the pipe before prq has printed everything. Commands write with
+        // `writeln!` rather than `println!`, which would panic, so it arrives here as an error.
+        Err(e)
+            if e.root_cause()
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
+    let mut out = io::stdout();
     let mut cfg = Config::load()?;
     cfg.theme = cli.theme.unwrap_or(cfg.theme);
     let Some(cmd) = cli.cmd else {
@@ -120,14 +136,14 @@ fn main() -> Result<()> {
         Cmd::ReadOnly(c) => c.run(&cfg),
         Cmd::Start => {
             if daemon::running() {
-                println!("already running");
+                writeln!(out, "already running")?;
                 return Ok(());
             }
             if !service::installed() {
                 bail!("the service isn't installed: prq service install");
             }
             service::start()?;
-            println!("started");
+            writeln!(out, "started")?;
             Ok(())
         }
         Cmd::Daemon => daemon::run(),
@@ -135,15 +151,16 @@ fn main() -> Result<()> {
             match action {
                 LaunchdAction::Install => {
                     service::install()?;
-                    println!(
+                    writeln!(
+                        out,
                         "Started. It syncs every {}s and drafts per [auto_run]; log: {}",
                         cfg.poll_seconds,
                         service::log_path().display()
-                    );
+                    )?;
                 }
                 LaunchdAction::Uninstall => {
                     service::uninstall()?;
-                    println!("Stopped and removed.");
+                    writeln!(out, "Stopped and removed.")?;
                 }
             }
             Ok(())
@@ -162,24 +179,25 @@ fn main() -> Result<()> {
 
 impl ServiceCmd {
     fn run(self, cfg: &Config) -> Result<()> {
+        let mut out = io::stdout();
         let call = |req: Request| daemon::call::<()>(&req);
         match self {
             ServiceCmd::Sync => {
                 call(Request::Sync)?;
-                print_list(&queue(cfg)?, cfg, false);
+                print_list(&queue(cfg)?, cfg, false)?;
             }
             ServiceCmd::Add { url } => {
                 let id: i64 = daemon::call(&Request::Add { url })?;
                 let rows = queue(cfg)?;
-                print_list(&rows, cfg, false);
+                print_list(&rows, cfg, false)?;
                 if rows.iter().find(|r| r.task.id == id).is_none_or(|r| r.tab.is_none()) {
-                    println!("{}", status::NOTHING_TO_ANSWER);
+                    writeln!(out, "{}", status::NOTHING_TO_ANSWER)?;
                 }
             }
             ServiceCmd::Review { url } => {
                 let task_id: i64 = daemon::call(&Request::Add { url: url.clone() })?;
                 let kind: String = daemon::call(&Request::Draft { task_id })?;
-                println!("Drafting a {kind} of {url}; prq shows it when it's ready.");
+                writeln!(out, "Drafting a {kind} of {url}; prq shows it when it's ready.")?;
             }
             ServiceCmd::Send { url } => {
                 let (host, repo, number) = github::parse_pr_url(&url).context("expected a PR URL")?;
@@ -193,10 +211,13 @@ impl ServiceCmd {
                     bail!("nothing is checked to send");
                 }
                 for f in &checked {
-                    println!("{}:{}  {}", f.path, f.line, f.body());
+                    writeln!(out, "{}:{}  {}", f.path, f.line, f.body())?;
                 }
                 if job.head_sha != row.task.pr.head_sha {
-                    println!("The draft is for an older commit; the comments will be pinned to it.");
+                    writeln!(
+                        out,
+                        "The draft is for an older commit; the comments will be pinned to it."
+                    )?;
                 }
                 if confirm(&format!(
                     "Send {} comments to {} as a pending review?",
@@ -207,30 +228,41 @@ impl ServiceCmd {
                         task_id: row.task.id,
                         job_id: job.id,
                     })?;
-                    println!(
+                    writeln!(
+                        out,
                         "Sent {n} comments as a pending review. Submit it on GitHub: {}",
                         row.task.pr.url
-                    );
+                    )?;
                 } else {
-                    println!("Nothing sent.");
+                    writeln!(out, "Nothing sent.")?;
                 }
             }
             ServiceCmd::Status => {
                 match daemon::call::<daemon::State>(&Request::Status) {
-                    Ok(s) => println!(
+                    Ok(s) => writeln!(
+                        out,
                         "running{}{}",
                         if s.paused { ", paused (prq resume)" } else { "" },
                         s.error.map(|e| format!("; last round failed: {e}")).unwrap_or_default()
-                    ),
-                    Err(_) => println!("not running (prq start)"),
+                    )?,
+                    Err(_) => writeln!(out, "not running (prq start)")?,
                 }
                 if cfg!(target_os = "macos") {
-                    println!("launchd: {}", service::status()?);
+                    writeln!(out, "launchd: {}", service::status()?)?;
                 }
             }
-            ServiceCmd::Stop => call(Request::Stop).map(|()| println!("stopped"))?,
-            ServiceCmd::Pause => call(Request::Pause).map(|()| println!("paused"))?,
-            ServiceCmd::Resume => call(Request::Resume).map(|()| println!("resumed"))?,
+            ServiceCmd::Stop => {
+                call(Request::Stop)?;
+                writeln!(out, "stopped")?;
+            }
+            ServiceCmd::Pause => {
+                call(Request::Pause)?;
+                writeln!(out, "paused")?;
+            }
+            ServiceCmd::Resume => {
+                call(Request::Resume)?;
+                writeln!(out, "resumed")?;
+            }
         }
         Ok(())
     }
@@ -239,16 +271,17 @@ impl ServiceCmd {
 impl ReadOnlyCmd {
     fn run(self, cfg: &Config) -> Result<()> {
         let conn = db::open_read_only(&config::db_path())?;
+        let mut out = io::stdout();
         match self {
-            ReadOnlyCmd::List { all } => print_list(&queue::rows(db::data(&conn)?, cfg, now()), cfg, all),
+            ReadOnlyCmd::List { all } => print_list(&queue::rows(db::data(&conn)?, cfg, now()), cfg, all)?,
             ReadOnlyCmd::Stats => {
                 for (label, value) in stats::report(&conn, now())? {
-                    println!("{label:<12} {value}");
+                    writeln!(out, "{label:<12} {value}")?;
                 }
             }
             ReadOnlyCmd::Decisions { repo } => {
                 let d = stats::decisions(&conn, repo.as_deref())?;
-                println!("{}", serde_json::to_string_pretty(&d)?);
+                writeln!(out, "{}", serde_json::to_string_pretty(&d)?)?;
             }
         }
         Ok(())
@@ -286,10 +319,11 @@ fn ensure_service() -> Result<()> {
 /// Asks until the answer is y or n.
 fn confirm(question: &str) -> Result<bool> {
     loop {
-        print!("{question} (y/n) ");
-        std::io::stdout().flush()?;
+        let mut out = io::stdout();
+        write!(out, "{question} (y/n) ")?;
+        out.flush()?;
         let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer)? == 0 {
+        if io::stdin().read_line(&mut answer)? == 0 {
             return Ok(false);
         }
         match answer.trim() {
@@ -300,16 +334,17 @@ fn confirm(question: &str) -> Result<bool> {
     }
 }
 
-fn print_list(rows: &[Row], cfg: &Config, all: bool) {
-    let now = now();
+fn print_list(rows: &[Row], cfg: &Config, all: bool) -> io::Result<()> {
+    let (now, mut out) = (now(), io::stdout());
     for tab in Tab::ALL {
         let rs: Vec<_> = rows.iter().filter(|r| r.tab == Some(tab)).collect();
         if rs.is_empty() || (tab == Tab::Done && !all) {
             continue;
         }
-        println!("{} ({})", tab.title(), rs.len());
+        writeln!(out, "{} ({})", tab.title(), rs.len())?;
         for r in rs {
-            println!(
+            writeln!(
+                out,
                 "  {:<8}  {:<30}  {:<13}  {:<7}  {:<18}  {:<17}  {:>4}  {}",
                 r.type_label(),
                 truncate(&r.task.key(), 30),
@@ -319,7 +354,8 @@ fn print_list(rows: &[Row], cfg: &Config, all: bool) {
                 status::pr_state(&r.task.pr),
                 r.since().map(|t| ago(t, now)).unwrap_or_default(),
                 truncate(&r.task.pr.title, cfg.title_max)
-            );
+            )?;
         }
     }
+    Ok(())
 }
