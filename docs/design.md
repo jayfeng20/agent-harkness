@@ -210,7 +210,9 @@ timeout_minutes = 30
   options can still run programs. So the list leaves out `git grep` (`-O<cmd>` runs a command, in
   more spellings than a deny rule can catch), `git fetch` (`--upload-pack`), `git remote` (`add`)
   and `gh api` (`-f` makes it a POST), and denies `--output`, which makes `git diff`, `log` and
-  `show` write files. The agent searches the checkout with Read, Grep and Glob instead. The skills'
+  `show` write files. The agent searches the checkout with Read, Grep and Glob instead, and those
+  read only the clone, the job folder, the skill's own files and your review rules (each passed
+  with `--add-dir`), not your other files, such as a shell profile with keys in it. The skills'
   own `allowed-tools`, used when you run them yourself, pre-approve the same safe list, and the
   README suggests the `--output` deny rule for your settings. Running jobs in Claude Code's sandbox
   would be the stronger fix.
